@@ -18,6 +18,12 @@ consumer; `examples/` shows headless embedding. Model access goes through pi-ai
 - Tests: `pnpm test` (one file: `pnpm exec tsx --test tests/<file>.test.ts`).
 - Typecheck without writing `dist`: `pnpm exec tsc --noEmit` (src) or `pnpm typecheck:tests` (tests). `pnpm build` compiles only `src/**/*` and does not typecheck `tests/`.
 
+- After building, typecheck `examples/*.ts` with the CI NodeNext flags and run the four
+  credential-free examples in README. Use `TERM=xterm-256color pnpm test` for Unicode assertions.
+- Run `pnpm exec tsx tests/session-benchmark.ts --check` for the append-only workload.
+  The 80-turn measurement fell from 20,028,019 to 938,717 application bytes on macOS
+  arm64 / Node 24.24.0. See README for the workload, resume timings and limitations.
+
 ## Runtime Constraints
 
 - `src/core/config/index.ts` resolves model config **lazily** — importing it never
@@ -72,6 +78,17 @@ consumer; `examples/` shows headless embedding. Model access goes through pi-ai
   acknowledge injected results only after their matching message checkpoint commits.
   Suppressed or delivered results remain inspectable; cancellation must not delete them.
 
+- Serialize writes by canonical session directory. Validate the checkpoint and any retry
+  prefix before touching slots or repairing a tail. New slot references cover an exact
+  byte prefix. Preserve version-1 full-context readers and the legacy upgrade path.
+- Incremental lead summaries retain an unchanged prefix. Full derived views can lag
+  between geometric refreshes. Explicit `flush()` and successful `close()` publish all views.
+- Gate live uncertain outcomes as well as recovered ones. Only a committed decision
+  clears the gate. Validate batch IDs before dispatch and isolate hook result copies.
+- On resume intersect the persisted tool scope with the host agent's scope. Restore
+  permission callbacks from the host only. Keep bounded stop outcomes independent
+  from actual resource settlement and preserve cleanup errors.
+
 ## Tools, State, and Docs
 
 - Builtin tools live one per file under `src/core/tools/<group>/`, return
@@ -79,7 +96,10 @@ consumer; `examples/` shows headless embedding. Model access goes through pi-ai
   manifest and order are in `src/core/tools/builtins.ts`.
 - `src/core/tools/profiles.ts` controls which tools subagents may use (subagents only narrow).
 - `src/core/tools/mcp/` exposes a mock client and a real stdio client behind `McpClient`;
-  `.coil/config/mcp.json` registers them as `mcp__server__tool` without changing dispatch.
+  `.coil/config/mcp.json` registers them as `mcp__server__tool`. Discovery starts local
+  processes. Review configuration before TUI startup or use `--no-project-mcp`.
+  Hosts control `projectMcp`, `approve` and `inheritEnv`. Never let project files
+  widen the inherited environment. Apply both shell gates to foreground and background.
 - `src/core/services/` holds `memory` and `skill` (non-model-facing services, wired in `app/context.ts`).
 - Local runtime state lives under `.coil/state/` (`sessions/`, `tasks/`, `memory/`, `transcripts/`)
   and is never committed; shared config (e.g. `.coil/config/mcp.json`) may be committed.
