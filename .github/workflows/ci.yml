@@ -22,7 +22,16 @@ jobs:
       - run: pnpm lint
       - run: pnpm format:check
       - run: pnpm build
+      - run: pnpm exec tsc --ignoreConfig --module NodeNext --moduleResolution NodeNext --target esnext --strict --exactOptionalPropertyTypes --noUncheckedIndexedAccess --verbatimModuleSyntax --skipLibCheck --noEmit examples/*.ts
+      - run: pnpm exec tsx examples/headless-agent.ts --scripted hello
+      - run: pnpm exec tsx examples/custom-tool.ts
+      - run: pnpm exec tsx examples/cancel-run.ts
+      - run: pnpm exec tsx examples/recover-session.ts
+      - run: pnpm bench:reliability --rounds 1
+      - run: pnpm bench:contracts
+      - run: pnpm bench:persistence
       - run: pnpm test
         env:
           ANTHROPIC_API_KEY: ci-test-key
           MODEL_ID: test-model
+          TERM: xterm-256color
