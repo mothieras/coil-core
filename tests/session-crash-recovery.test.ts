@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
-import { fork } from "node:child_process";
-import { once } from "node:events";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { SessionController } from "../src/core/session/controller.js";
 import { SessionStore } from "../src/core/session/store/sessionStore.js";
@@ -12,8 +9,8 @@ import { builtinTool } from "../src/core/tools/types.js";
 import { logFromSnapshot } from "../src/tui/state.js";
 import type { CrashWindow } from "./fixtures/session-crash.js";
 import { fakeProvider, textMessage, toolCall, toolCallMessage } from "./helpers/pi.js";
+import { crash, effects } from "./helpers/sessionCrash.js";
 
-const fixture = fileURLToPath(new URL("./fixtures/session-crash.ts", import.meta.url));
 const windows: CrashWindow[] = [
   "before_intent",
   "after_intent",
@@ -57,40 +54,6 @@ for (const window of ["async_saved", "async_injected", "async_confirmed"] as con
       await reopened.close();
     },
   );
-}
-
-async function crash(workspace: string, window: CrashWindow): Promise<void> {
-  const child = fork(fixture, [workspace, window], {
-    execArgv: ["--import", "tsx"],
-    stdio: ["ignore", "ignore", "pipe", "ipc"],
-  });
-  let stderr = "";
-  child.stderr!.setEncoding("utf8").on("data", (text: string) => {
-    stderr += text;
-  });
-  const exited = once(child, "exit");
-  try {
-    const message = await Promise.race([
-      once(child, "message", { signal: AbortSignal.timeout(8_000) }),
-      exited.then(() => {
-        throw new Error(`Fixture exited before ${window}: ${stderr}`);
-      }),
-    ]);
-    assert.equal(message[0], "checkpoint reached");
-  } finally {
-    child.kill("SIGKILL");
-    const [code, signal] = await exited;
-    assert.deepEqual([code, signal], [null, "SIGKILL"], stderr);
-  }
-}
-
-async function effects(workspace: string): Promise<string> {
-  try {
-    return await fs.readFile(path.join(workspace, "effects"), "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    return "";
-  }
 }
 
 for (const window of windows) {

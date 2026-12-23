@@ -5,6 +5,8 @@ export type McpServerConfig = {
   name: string;
   command: string;
   args: string[];
+  /** Host-only allowlist. Project files cannot opt themselves into additional variables. */
+  inheritEnv?: readonly string[] | undefined;
   env?: Record<string, string> | undefined;
 };
 

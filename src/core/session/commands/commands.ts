@@ -50,11 +50,8 @@ export class SessionCommands {
     this.emit = deps.emit;
   }
 
-  async handle(command: string): Promise<SessionCommandResult> {
+  async handle(name: string, args: string): Promise<SessionCommandResult> {
     throwIfAborted(this.signal);
-    const trimmed = command.slice(1).trim();
-    const [name = ""] = trimmed.split(/\s+/, 1);
-    const args = trimmed.slice(name.length).trim();
     switch (name) {
       case "exit":
       case "quit":
@@ -90,8 +87,6 @@ export class SessionCommands {
           body: this.subagentSummary(),
           focus: "subagents",
         };
-      case "compact":
-        return this.compact("manual slash command");
       case "ping":
         return this.ping();
       case "report": {

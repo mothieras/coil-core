@@ -1,3 +1,4 @@
+import { SessionOwner } from "./sessionOwner.js";
 import { useEffect, useRef, useState } from "react";
 import type { CheckPermissionFn } from "../core/permission/types.js";
 import type { ModelConnection } from "../core/providers/index.js";
@@ -18,7 +19,8 @@ export type UseSessionOptions = {
   bridge: PermissionBridge;
   initialController: SessionController;
   loadProviders: () => Promise<ToolProviderLoadResult[]>;
-  onExit?: (() => void) | undefined;
+  owner?: SessionOwner;
+  onExit?: ((code?: number) => void) | undefined;
   model?: string | undefined;
   modelConnection?: ModelConnection | undefined;
 };
@@ -41,7 +43,9 @@ export type UseSessionApi = {
 };
 
 export function useSession(opts: UseSessionOptions): UseSessionApi {
-  const controllerRef = useRef<SessionController>(opts.initialController);
+  const [owner] = useState(() => opts.owner ?? new SessionOwner(opts.initialController));
+  const interaction = useRef<Set<string> | null>(null);
+  const failedClose = useRef(false);
   const unsubRef = useRef<(() => void) | null>(null);
   const busyRef = useRef<boolean>(false);
   const interruptRef = useRef<boolean>(false);
@@ -72,14 +76,21 @@ export function useSession(opts: UseSessionOptions): UseSessionApi {
   function bindController(controller: SessionController): void {
     unsubRef.current?.();
     unsubRef.current = controller.subscribe((event, snapshot) => {
+      if (
+        event.type === "run_changed" &&
+        event.run.agentKind === "lead" &&
+        event.run.status === "running"
+      )
+        interaction.current?.add(event.run.id);
       setState((s) => applyTuiEvent({ ...s, snapshot }, event, snapshot));
     });
   }
   useEffect(() => {
-    bindController(controllerRef.current);
+    bindController(owner.current);
     return () => {
       unsubRef.current?.();
-      if (!busyRef.current) void controllerRef.current.close().catch(() => undefined);
+      closingRef.current = true;
+      void owner.close().catch(() => undefined);
     };
   }, []);
 
@@ -127,9 +138,10 @@ export function useSession(opts: UseSessionOptions): UseSessionApi {
       return;
     }
     interruptRef.current = false;
+    interaction.current = new Set();
     try {
       await drainTurn(text, {
-        controller: controllerRef.current,
+        controller: owner.current,
         onPhase: (phase) => {
           if (!closingRef.current) setPhase(phase);
         },
@@ -137,6 +149,8 @@ export function useSession(opts: UseSessionOptions): UseSessionApi {
       });
     } catch (err) {
       reportError("Turn", err);
+    } finally {
+      interaction.current = null;
     }
   }
 
@@ -152,7 +166,7 @@ export function useSession(opts: UseSessionOptions): UseSessionApi {
   async function runSlash(command: string): Promise<void> {
     if (!beginOperation("Command")) return;
     try {
-      const result = await controllerRef.current.handleSlashCommand(command);
+      const result = await owner.current.handleSlashCommand(command);
       if (result.action === "message") {
         // Expanded .coil/commands templates run under the same operation lock.
         await executeMessage(result.text);
@@ -168,7 +182,7 @@ export function useSession(opts: UseSessionOptions): UseSessionApi {
         opts.onExit?.();
       }
     } catch (err) {
-      if (closingRef.current) setPhase("close-failed");
+      if (closingRef.current) markCloseFailed();
       reportError("Command", err);
     } finally {
       endOperation();
@@ -181,7 +195,7 @@ export function useSession(opts: UseSessionOptions): UseSessionApi {
       if (/\s/.test(arg)) {
         throw new Error("Use /login [provider] and enter credentials when prompted.");
       }
-      if (controllerRef.current.appContext.subAgentRunner.hasRunning()) {
+      if (owner.current.appContext.subAgentRunner.hasRunning()) {
         throw new Error(
           "Wait for running subagents to finish before changing the model connection.",
         );
@@ -231,7 +245,7 @@ export function useSession(opts: UseSessionOptions): UseSessionApi {
         );
         return;
       }
-      if (target.id === controllerRef.current.getSnapshot().session?.id) {
+      if (target.id === owner.current.getSnapshot().session?.id) {
         setState((s) =>
           appendInfoLog(s, {
             id: nextId(),
@@ -244,32 +258,27 @@ export function useSession(opts: UseSessionOptions): UseSessionApi {
 
       // Build the next controller before disposing the current one. If loading
       // the saved state fails, the current session remains fully usable.
-      const providers = await opts.loadProviders();
-      let next: SessionController;
-      try {
-        next = await SessionController.resume({
-          workspaceRoot: opts.workspaceRoot,
-          sessionId: target.id,
-          store: opts.store,
-          checkPermission: opts.checkPermission,
-          provider: modelConnection?.provider,
-          toolProviderResults: providers,
-        });
-      } catch (error) {
-        await closeProviderResults(providers);
-        throw error;
-      }
-
-      unsubRef.current?.();
-      try {
-        await controllerRef.current.close();
-      } catch (error) {
-        bindController(controllerRef.current);
-        await closeProviderResults(providers);
-        throw error;
-      }
-      next.registerRuntimeHooks();
-      controllerRef.current = next;
+      if (closingRef.current) return;
+      await owner.switchTo(async () => {
+        const providers = await opts.loadProviders();
+        try {
+          const next = await SessionController.resume({
+            workspaceRoot: opts.workspaceRoot,
+            sessionId: target.id,
+            store: opts.store,
+            checkPermission: opts.checkPermission,
+            provider: modelConnection?.provider,
+            toolProviderResults: providers,
+          });
+          next.registerRuntimeHooks();
+          return next;
+        } catch (error) {
+          await closeProviderResults(providers);
+          throw error;
+        }
+      });
+      if (closingRef.current) return;
+      const next = owner.current;
       bindController(next);
       historyRef.current = [];
       setInput("");
@@ -277,10 +286,17 @@ export function useSession(opts: UseSessionOptions): UseSessionApi {
         createTuiState(next.getSnapshot(), { model: modelConnection?.modelId ?? opts.model }),
       );
     } catch (err) {
+      if (owner.closeFailed) markCloseFailed();
       reportError("Resume", err);
     } finally {
       endOperation();
     }
+  }
+
+  function markCloseFailed(): void {
+    closingRef.current = true;
+    failedClose.current = true;
+    setPhase("close-failed");
   }
 
   async function shutdown(): Promise<void> {
@@ -288,7 +304,7 @@ export function useSession(opts: UseSessionOptions): UseSessionApi {
     setPhase("closing");
     interruptRef.current = true;
     await login.cancel()?.catch(() => undefined);
-    await controllerRef.current.close();
+    await owner.close();
     unsubRef.current?.();
   }
 
@@ -333,16 +349,24 @@ export function useSession(opts: UseSessionOptions): UseSessionApi {
       return;
     }
     interruptRef.current = true;
-    void controllerRef.current.cancelRun().catch((error) => reportError("Cancel", error));
+    for (const id of interaction.current ?? []) {
+      void owner.current.cancelRun(id).catch((error) => reportError("Cancel", error));
+    }
   }
 
   function quit(): void {
+    if (failedClose.current) {
+      failedClose.current = false;
+      opts.onExit?.(1);
+      return;
+    }
+    if (closingRef.current) return;
     busyRef.current = true;
     setBusy(true);
     void shutdown()
       .then(() => opts.onExit?.())
       .catch((error: unknown) => {
-        setPhase("close-failed");
+        markCloseFailed();
         reportError("Exit", error);
       });
   }

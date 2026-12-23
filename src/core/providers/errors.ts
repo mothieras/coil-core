@@ -11,9 +11,13 @@ export class ProviderRequestError extends Error {
 
   constructor(
     message: string,
-    options: { status?: number | undefined; headers?: ProviderErrorHeaders | undefined } = {},
+    options: {
+      cause?: unknown;
+      status?: number | undefined;
+      headers?: ProviderErrorHeaders | undefined;
+    } = {},
   ) {
-    super(message);
+    super(message, { cause: options.cause });
     this.name = "ProviderRequestError";
     this.status = options.status;
     this.headers = options.headers;

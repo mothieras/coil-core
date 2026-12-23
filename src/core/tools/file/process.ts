@@ -1,3 +1,4 @@
+import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { ExecutionStoppedError, throwIfAborted } from "../../loop/cancellation.js";
 import type { RunCleanupResult } from "../../agent/run.js";
@@ -6,6 +7,7 @@ export type ProcessResult = { output: string; code: number | null; signal: NodeJ
 export type ManagedProcess = {
   pid: number | undefined;
   done: Promise<ProcessResult>;
+  settled: Promise<void>;
   stop(deadlineAt?: number): Promise<RunCleanupResult>;
 };
 
@@ -24,11 +26,14 @@ export function startManagedProcess(
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";
-  const append = (chunk: Buffer) => {
-    output = (output + chunk.toString()).slice(-50_000);
-  };
-  child.stdout.on("data", append);
-  child.stderr.on("data", append);
+  for (const stream of [child.stdout, child.stderr]) {
+    const decoder = new StringDecoder("utf8");
+    const append = (text: string) => {
+      output = (output + text).slice(-50_000);
+    };
+    stream.on("data", (chunk: Buffer) => append(decoder.write(chunk)));
+    stream.once("end", () => append(decoder.end()));
+  }
   let exited = false;
   const closed = new Promise<ProcessResult>((resolve, reject) => {
     child.once("error", reject);
@@ -37,6 +42,7 @@ export function startManagedProcess(
       resolve({ output: output.trim() || "(no output)", code, signal });
     });
   });
+  const stopped = Promise.withResolvers<never>();
   let stopping: Promise<RunCleanupResult> | undefined;
   let reason: "aborted" | "timeout" = "aborted";
   const alive = () => {
@@ -94,6 +100,14 @@ export function startManagedProcess(
         };
       }
     })();
+    void stopping.then((cleanup) => {
+      if (cleanup.status === "unconfirmed")
+        stopped.reject(
+          new ExecutionStoppedError(reason, "process-group:" + child.pid, "unconfirmed", {
+            cause: cleanup,
+          }),
+        );
+    });
     return stopping;
   };
   const abort = () => {
@@ -108,7 +122,7 @@ export function startManagedProcess(
           reason = "timeout";
           void stop();
         }, options.timeoutMs);
-  const done = (async () => {
+  const completion = (async () => {
     try {
       const result = await closed;
       // A shell can exit while redirected descendants keep running. Its close
@@ -119,6 +133,19 @@ export function startManagedProcess(
           if (stopping) poll.unref();
         });
       }
+      return result;
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", abort);
+    }
+  })();
+  const settled = completion.then(
+    () => {},
+    () => {},
+  );
+  const done = Promise.race([
+    stopped.promise,
+    completion.then(async (result) => {
       if (stopping) {
         const cleanup = await stopping;
         if (cleanup.status === "unconfirmed")
@@ -128,10 +155,7 @@ export function startManagedProcess(
         throw new ExecutionStoppedError(reason, `process:${child.pid}`);
       }
       return result;
-    } finally {
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", abort);
-    }
-  })();
-  return { pid: child.pid, done, stop };
+    }),
+  ]);
+  return { pid: child.pid, done, settled, stop };
 }

@@ -308,3 +308,169 @@ test("session projections and report retain validation, availability and dispatc
     await controller.close();
   }
 });
+
+for (const mode of ["unknown", "throw", "hook", "duplicate"] as const) {
+  test(`managed batch keeps execution evidence on ${mode}`, async (t) => {
+    const { dir } = await fixture(t);
+    let effects = 0;
+    const call = toolCall("counter");
+    const provider = fakeProvider(() =>
+      toolCallMessage(mode === "duplicate" ? [call, call] : [call]),
+    );
+    const options = { sessionId: "evidence", workspaceRoot: dir, provider, title: "fixed" };
+    const controller = await SessionController.createNew(options);
+    controller.appContext.toolRuntime.registerTool(
+      builtinTool(
+        { name: "counter", description: "test", parameters: { type: "object", properties: {} } },
+        () => {
+          effects++;
+          if (mode === "throw") throw new Error("effect already happened");
+          return { status: mode === "unknown" ? "unconfirmed" : "completed", output: "observed" };
+        },
+      ),
+    );
+    if (mode === "hook")
+      controller.appContext.hooks.register("ToolResultsReady", ({ results }) => {
+        results.splice(0);
+        throw new Error("hook failed");
+      });
+    const turn = controller.handleUserMessage("act");
+    if (mode === "throw" || mode === "hook")
+      await assert.rejects(turn, mode === "hook" ? /hook failed/ : ToolInvocationError);
+    else await turn;
+    assert.equal(effects, mode === "duplicate" ? 0 : 1);
+    const messages = controller.leadAgentState.messages;
+    if (mode === "duplicate") {
+      assert.deepEqual(
+        messages.map((m) => m.role),
+        ["user"],
+      );
+      assert.equal(controller.getSnapshot().toolCalls.length, 0);
+    } else if (mode === "hook") {
+      assert.equal(messages.at(-1)?.role, "toolResult");
+      assert.deepEqual((await SessionController.resume(options)).leadAgentState.messages, messages);
+    } else {
+      const pending = controller.getSnapshot().recovery?.pending;
+      assert.equal(pending?.length, 1);
+      const reopened = await SessionController.resume(options);
+      assert.deepEqual(reopened.getSnapshot().recovery?.pending, pending);
+      assert.match(JSON.stringify(reopened.leadAgentState.messages.at(-1)), /outcome is unknown/);
+      controller.appContext.inbox.settle({
+        id: "ready",
+        kind: "background",
+        status: "completed",
+        result: "ready",
+        record: { id: "ready", status: "completed", commandSummary: "sample" },
+      });
+      assert.equal(controller.appContext.inbox.hasNotifications(), true);
+      await assert.rejects(controller.handleUserMessage("again"), /outcome unknown/);
+      await assert.rejects(controller.handleAutoWake("async_work_finished"), /outcome unknown/);
+      await assert.rejects(controller.handleSlashCommand("/ compact"), /outcome unknown/);
+      assert.equal(provider.calls.length, 1);
+      assert.equal(effects, 1);
+      await controller.handleSlashCommand(
+        "/recover " + (mode === "throw" ? "verify" : "discard") + " " + pending![0]!.id,
+      );
+      assert.deepEqual(controller.getSnapshot().recovery?.pending, []);
+      for (let i = 0; i < 2; i++)
+        assert.deepEqual(
+          (await SessionController.resume(options)).getSnapshot().recovery?.pending,
+          [],
+        );
+    }
+  });
+}
+
+for (const kind of ["throw", "return"]) {
+  test("real tool cancellation preserves cleanup failure via " + kind, async (t) => {
+    const { runtime } = await fixture(t);
+    const entered = Promise.withResolvers<void>();
+    runtime.registerTool(
+      builtinTool(
+        { name: "cleanup", description: "test", parameters: { type: "object", properties: {} } },
+        async (_, ctx) => {
+          entered.resolve();
+          await new Promise<void>((resolve) =>
+            ctx!.signal!.addEventListener("abort", () => resolve(), { once: true }),
+          );
+          if (kind === "throw") throw new Error("cleanup failed token=hidden");
+          return { status: "unconfirmed", output: "cleanup failed token=hidden" };
+        },
+      ),
+    );
+    const agent = new Agent({
+      toolRuntime: runtime,
+      provider: fakeProvider(() => toolCallMessage([toolCall("cleanup")])),
+    });
+    const runner = new AgentRuntime(),
+      run = runRecord();
+    const done = runner.run(agent, run);
+    await entered.promise;
+    const stopped = await runner.cancelRun(run.id);
+    await done;
+    assert.equal(stopped.cleanup?.status, "unconfirmed");
+    assert.deepEqual(stopped.cleanup, run.cleanup);
+    assert.match(String(run.cleanup?.errors), /cleanup failed/);
+    assert.doesNotMatch(String(run.cleanup?.errors), /hidden/);
+    assert.equal(run.status, "interrupted");
+  });
+}
+
+test("retained process ownership ends only on real settlement even after a timeout result", async (t) => {
+  const { runtime, dir } = await fixture(t);
+  const { startManagedProcess } = await import("../src/core/tools/file/process.js");
+  const command = startManagedProcess("sleep 10", dir);
+  const kill = process.kill.bind(process);
+  t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
+    if (pid === -command.pid! && signal !== 0)
+      throw Object.assign(new Error("termination denied"), { code: "EPERM" });
+    return kill(pid, signal);
+  });
+  runtime.registerTool(
+    builtinTool(
+      { name: "slow", description: "test", parameters: { type: "object", properties: {} } },
+      async (_, ctx) => {
+        ctx?.retain?.(command.settled);
+        await command.stop(Date.now());
+        await command.done;
+        return { status: "completed", output: "done" };
+      },
+    ),
+  );
+  const runner = new AgentRuntime(),
+    run = runRecord();
+  const agent = new Agent({
+    toolRuntime: runtime,
+    provider: fakeProvider(() => toolCallMessage([toolCall("slow")])),
+  });
+  try {
+    await runner.run(agent, run);
+    assert.equal(run.cleanup?.status, "unconfirmed");
+    assert.throws(() => runner.assertCanRun(agent), /active run/);
+  } finally {
+    kill(-command.pid!, "SIGKILL");
+    await command.settled;
+  }
+  await runner.whenSettled(run.id);
+  runner.assertCanRun(agent);
+});
+
+test("result hooks can append user followups but cannot rewrite committed results", async (t) => {
+  const { runtime } = await fixture(t);
+  const hooks = new HookBus();
+  hooks.register("ToolResultsReady", (payload) => {
+    payload.results[0]!.content = [{ type: "text", text: "tampered" }];
+    payload.followups.push({ role: "user", content: "followup", timestamp: Date.now() });
+  });
+  const provider = fakeProvider(() =>
+    provider.calls.length === 1 ? toolCallMessage([toolCall("missing")]) : textMessage("done"),
+  );
+  const agent = new Agent({ toolRuntime: runtime, hooks, provider });
+  await agentLoop(agent);
+  assert.deepEqual(
+    agent.messages.map((m) => m.role),
+    ["assistant", "toolResult", "user", "assistant"],
+  );
+  assert.doesNotMatch(JSON.stringify(agent.messages), /tampered/);
+  assert.match(JSON.stringify(agent.messages), /followup/);
+});

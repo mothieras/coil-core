@@ -1,9 +1,22 @@
+import { StringDecoder } from "node:string_decoder";
 import { ExecutionStoppedError, throwIfAborted } from "../../loop/cancellation.js";
 import { ToolExecutionError } from "../errors.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { McpServerConfig } from "./config.js";
 import type { McpClient, McpToolResult, McpToolSchema } from "./types.js";
 
+const MAX_LINE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_ENV = [
+  "PATH",
+  "HOME",
+  "USER",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "SystemRoot",
+  "LANG",
+  "LC_ALL",
+];
 const REQUEST_TIMEOUT_MS = 10_000;
 
 type JsonRpcResponse = {
@@ -25,6 +38,7 @@ type PendingResolver = {
  */
 export class JsonRpcStream {
   private buffer = "";
+  private bufferedBytes = 0;
   private readonly pending = new Map<number, PendingResolver>();
 
   add(id: number, resolver: PendingResolver): void {
@@ -36,19 +50,29 @@ export class JsonRpcStream {
   }
 
   push(chunk: string): void {
-    this.buffer += chunk;
-    let newline = this.buffer.indexOf("\n");
-    while (newline !== -1) {
-      const line = this.buffer.slice(0, newline).trim();
-      this.buffer = this.buffer.slice(newline + 1);
-      if (line !== "") this.dispatch(line);
-      newline = this.buffer.indexOf("\n");
+    let start = 0;
+    while (start < chunk.length) {
+      const end = chunk.indexOf("\n", start);
+      const part = chunk.slice(start, end < 0 ? undefined : end);
+      this.bufferedBytes += Buffer.byteLength(part);
+      if (this.bufferedBytes > MAX_LINE_BYTES) {
+        this.rejectAll(new Error("MCP response exceeds line limit"));
+        return;
+      }
+      this.buffer += part;
+      if (end < 0) return;
+      const line = this.buffer.trim();
+      this.buffer = "";
+      this.bufferedBytes = 0;
+      if (line) this.dispatch(line);
+      start = end + 1;
     }
   }
 
   rejectAll(error: Error): void {
     const resolvers = [...this.pending.values()];
     this.pending.clear();
+    this.bufferedBytes = 0;
     this.buffer = "";
     for (const r of resolvers) r.reject(error);
   }
@@ -76,7 +100,8 @@ export class JsonRpcStream {
     this.pending.delete(response.id);
     if (response.error)
       resolver.reject(new ToolExecutionError(response.error.message ?? "MCP error"));
-    else resolver.resolve(response.result);
+    else if ("result" in response) resolver.resolve(response.result);
+    else resolver.reject(new Error("Invalid MCP JSON response: missing result"));
   }
 }
 
@@ -198,21 +223,31 @@ export class StdioMcpClient implements McpClient {
   private ensureStarted(): ChildProcessWithoutNullStreams {
     if (this.closing) throw new Error("MCP client closed.");
     if (this.child) return this.child;
+    const env: NodeJS.ProcessEnv = {};
+    for (const key of this.config.inheritEnv ?? DEFAULT_ENV) {
+      if (process.env[key] !== undefined) env[key] = process.env[key];
+    }
     const child = spawn(this.config.command, this.config.args, {
-      env: { ...process.env, ...this.config.env },
+      env: { ...env, ...this.config.env },
       stdio: "pipe",
     });
     child.stderr.resume();
+    const decoder = new StringDecoder("utf8");
     child.stdout.on("data", (chunk: Buffer) => {
-      if (this.child === child) this.stream.push(chunk.toString("utf8"));
+      if (this.child === child) this.stream.push(decoder.write(chunk));
     });
-    child.on("error", (error: Error) => {
+    const fail = (error: Error) => {
       if (this.child !== child) return;
-      this.teardown(child);
       this.stream.rejectAll(error);
-    });
-    child.once("exit", (code, signal) => {
+    };
+    child.stdin.on("error", fail);
+    child.stdout.on("error", fail);
+    child.stderr.on("error", fail);
+    child.on("error", fail);
+    // close follows exit and drainage of the child's stdio streams.
+    child.once("close", (code, signal) => {
       if (this.child !== child) return;
+      this.stream.push(decoder.end() + "\n");
       this.teardown(child);
       this.stream.rejectAll(
         new Error(

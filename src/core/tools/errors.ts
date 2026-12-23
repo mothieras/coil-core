@@ -31,7 +31,17 @@ export function fileToolFailure(error: unknown): ToolExecutionResult {
   const code = (error as NodeJS.ErrnoException | null)?.code;
   if (
     code &&
-    ["ENOENT", "EACCES", "EPERM", "EISDIR", "ENOTDIR", "ENOSPC", "EROFS", "EEXIST"].includes(code)
+    [
+      "ENOENT",
+      "ELOOP",
+      "EACCES",
+      "EPERM",
+      "EISDIR",
+      "ENOTDIR",
+      "ENOSPC",
+      "EROFS",
+      "EEXIST",
+    ].includes(code)
   )
     return {
       status: "error",

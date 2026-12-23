@@ -132,7 +132,8 @@ export class SubAgentRunner {
           completedRun.resultSummary ?? "",
         );
       })
-      .catch((error) => {
+      .catch(async (error) => {
+        await this.agentRuntime.whenSettled(run.id);
         entry.active = false;
         this.settle(
           subId,

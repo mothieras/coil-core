@@ -1,3 +1,5 @@
+import { Agent } from "../src/core/agent/agent.js";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -326,3 +328,244 @@ test("the legacy append API cannot write unframed events to a checkpoint session
 function recordReport(controller: SessionController, id: string): void {
   controller.recordReportWritten({ id, title: id, path: `${id}.md` });
 }
+
+test("a stale controller cannot change any files while the owner waits for a response", async (t) => {
+  const entered = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  const session = await create(t, {
+    provider: fakeProvider(async () => {
+      entered.resolve();
+      await release.promise;
+      return textMessage("a");
+    }),
+  });
+  const stale = await SessionController.resume({
+    ...session,
+    provider: fakeProvider(() => textMessage("b")),
+  });
+  const running = session.controller.handleUserMessage("owner");
+  await entered.promise;
+  const readFiles = async () =>
+    Promise.all(
+      (await fs.readdir(session.directory, { withFileTypes: true }))
+        .filter((f) => f.isFile())
+        .map(async (f) => [f.name, await fs.readFile(path.join(session.directory, f.name))]),
+    );
+  try {
+    const before = await readFiles();
+    await assert.rejects(stale.handleUserMessage("other"), /checkpoint|journal/);
+    assert.deepEqual(await readFiles(), before);
+    assert.deepEqual(
+      (await SessionController.resume(session)).leadAgentState.messages,
+      session.controller.leadAgentState.messages,
+    );
+  } finally {
+    release.resolve();
+    await running;
+  }
+});
+
+test("incremental checkpoints recover across appends, replacement, torn context tail and flush", async (t) => {
+  const session = await create(t, { provider: fakeProvider(() => textMessage("回答")) });
+  const { controller, journal, directory, store, sessionId } = session;
+  for (let i = 0; i < 8; i++) {
+    await controller.handleUserMessage("用户" + i);
+    const reader = await SessionController.resume(session);
+    assert.deepEqual(reader.leadAgentState.messages, controller.leadAgentState.messages);
+    assert.deepEqual(
+      reader.getSnapshot().leadAgentMessages,
+      controller.getSnapshot().leadAgentMessages,
+    );
+    assert.deepEqual(reader.getSnapshot().recovery, { pending: [] });
+  }
+  const rows = (await fs.readFile(journal, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(
+    rows
+      .filter((e) => e.type === "lead_agent_state_saved")
+      .reduce((n, e) => n + e.state.messages.length, 0),
+    16,
+  );
+  assert.equal(rows.filter((e) => e.type === "checkpoint").length, 17);
+  await fs.appendFile(
+    path.join(directory, `lead-checkpoint-${rows.at(-1).context.slot}.json`),
+    Buffer.from([0xe4]),
+  );
+  const reader = await SessionController.resume(session);
+  assert.deepEqual(reader.leadAgentState.messages, controller.leadAgentState.messages);
+  reader.leadAgentState.messages.splice(0, 4);
+  await reader.flush();
+  assert.deepEqual(await store.loadLeadAgentMessages(sessionId), reader.leadAgentState.messages);
+  assert.deepEqual(
+    (await SessionController.resume(session)).leadAgentState.messages,
+    reader.leadAgentState.messages,
+  );
+});
+
+test("resume retains the lead allowlist and binds the host checker without persisting its code", async (t) => {
+  const base = await create(t);
+  let checks = 0;
+  const leadAgent = new Agent({
+    workspaceRoot: base.workspaceRoot,
+    toolRuntime: base.controller.appContext.toolRuntime,
+    allowedTools: ["read_file"],
+    checkPermission: async () => {
+      checks++;
+      return { allowed: false };
+    },
+  });
+  const options = {
+    workspaceRoot: base.workspaceRoot,
+    sessionId: "restricted",
+    title: "fixed",
+    provider: fakeProvider((req) =>
+      req.messages.at(-1)?.role === "user"
+        ? toolCallMessage([toolCall("read_file", { path: "x" })])
+        : textMessage("blocked"),
+    ),
+  };
+  const original = await SessionController.createNew({ ...options, leadAgent });
+  await original.close();
+  const restricted = await SessionController.resume(options);
+  assert.deepEqual(
+    restricted.leadAgentState.getToolDefinitions().map((t) => t.name),
+    ["read_file"],
+  );
+  const resumed = await SessionController.resume({ ...options, leadAgent });
+  await resumed.handleUserMessage("read");
+  assert.equal(checks, 1);
+  assert.equal(resumed.getSnapshot().toolCalls[0]?.dispatched, false);
+  assert.equal(resumed.getSnapshot().toolCalls[0]?.status, "permission_denied");
+});
+test("session and report paths require a safe segment", async (t) => {
+  const { workspaceRoot, store, sessionId } = await create(t);
+  for (const name of ["..", ".", "a/b", "..\\file", "", "/absolute"]) {
+    await assert.rejects(
+      SessionController.createNew({ workspaceRoot, sessionId: name }),
+      /single path segment/,
+    );
+    await assert.rejects(store.writeReport(sessionId, name, "oops"), /single path segment/);
+  }
+});
+test("spaced compact routes through controller and persists", async (t) => {
+  const session = await create(t, { provider: fakeProvider(() => textMessage("compact summary")) });
+  await session.controller.handleUserMessage("act");
+  const result = await session.controller.handleSlashCommand("/ compact");
+  assert.equal(result.action, "compact");
+  assert.equal(session.controller.leadAgentState.messages.length, 1);
+  assert.deepEqual(
+    (await SessionController.resume(session)).leadAgentState.messages,
+    session.controller.leadAgentState.messages,
+  );
+});
+test("first answer is recoverable while title is pending and cancellation does not retry it", async (t) => {
+  const entered = Promise.withResolvers<void>();
+  const provider = fakeProvider(() => {
+    if (provider.calls.length === 2) {
+      entered.resolve();
+      return new Promise(() => {});
+    }
+    return textMessage("answer");
+  });
+  const session = await create(t, { provider, title: undefined });
+  const pending = session.controller.handleUserMessage("act");
+  await entered.promise;
+  assert.deepEqual(
+    (await SessionController.resume(session)).leadAgentState.messages,
+    session.controller.leadAgentState.messages,
+  );
+  await session.controller.cancelRun();
+  await pending;
+  assert.equal(provider.calls[1]?.options?.signal?.aborted, true);
+  await session.controller.handleUserMessage("more");
+  assert.equal(provider.calls.length, 3);
+});
+test("cancelled first user turn never requests a title", async (t) => {
+  const entered = Promise.withResolvers<void>();
+  const provider = fakeProvider(
+    (_, call) =>
+      new Promise((resolve) => {
+        entered.resolve();
+        call.options?.signal?.addEventListener("abort", () => resolve(textMessage("late")));
+      }),
+  );
+  const session = await create(t, { provider, title: undefined });
+  const pending = session.controller.handleUserMessage("act");
+  await entered.promise;
+  await session.controller.cancelRun();
+  assert.equal((await pending).run.status, "interrupted");
+  assert.equal(provider.calls.length, 1);
+});
+
+test("reads legacy version-1 checkpoint slots and continues without losing history", async (t) => {
+  const session = await create(t, { provider: fakeProvider(() => textMessage("legacy")) });
+  const { controller, journal, directory } = session;
+  await controller.handleUserMessage("first");
+  const rows = (await fs.readFile(journal, "utf8")).trimEnd().split("\n");
+  const sha = (input: string) => createHash("sha256").update(input).digest("hex");
+  const checkpoint = JSON.parse(rows.pop()!);
+  const messages = JSON.stringify(controller.leadAgentState.messages);
+  checkpoint.context = { slot: 1, digest: sha(messages) };
+  checkpoint.digest = sha(
+    JSON.stringify([
+      checkpoint.sequence,
+      checkpoint.eventsDigest,
+      1,
+      checkpoint.context.digest,
+      checkpoint.awaitingModel,
+    ]),
+  );
+  await fs.writeFile(path.join(directory, "lead-checkpoint-1.json"), messages);
+  await fs.writeFile(journal, [...rows, JSON.stringify(checkpoint), ""].join("\n"));
+  const resumed = await SessionController.resume({
+    ...session,
+    provider: fakeProvider(() => textMessage("new")),
+  });
+  assert.deepEqual(resumed.leadAgentState.messages, controller.leadAgentState.messages);
+  await resumed.handleUserMessage("continue");
+  const reader = await SessionController.resume(session);
+  assert.deepEqual(reader.leadAgentState.messages, resumed.leadAgentState.messages);
+  assert.deepEqual(reader.getSnapshot().recovery, { pending: [] });
+});
+
+test("parallel writers at one boundary admit exactly one and preserve its context", async (t) => {
+  const session = await create(t, { provider: fakeProvider(() => textMessage("first")) });
+  const second = await SessionController.resume({
+    ...session,
+    provider: fakeProvider(() => textMessage("second")),
+  });
+  const writers = [session.controller, second];
+  const outcomes = await Promise.allSettled(
+    writers.map((writer, index) => writer.handleUserMessage("writer " + index)),
+  );
+  const successes = outcomes.flatMap((outcome, index) =>
+    outcome.status === "fulfilled" ? [index] : [],
+  );
+  assert.equal(successes.length, 1);
+  const reader = await SessionController.resume(session);
+  assert.deepEqual(reader.leadAgentState.messages, writers[successes[0]!]!.leadAgentState.messages);
+});
+
+test("acknowledgement failure after full append never truncates the committed context on retry", async (t) => {
+  const session = await create(t, { provider: fakeProvider(() => textMessage("test")) });
+  const append = fs.appendFile;
+  let failed = false;
+  t.mock.method(fs, "appendFile", async (...args: Parameters<typeof append>) => {
+    await append(...args);
+    if (!failed && args[0] === session.journal) {
+      failed = true;
+      throw new Error("after append");
+    }
+  });
+  await assert.rejects(session.controller.handleUserMessage("pending"), /after append/);
+  const reader = await SessionController.resume(session);
+  const truncate = t.mock.method(fs, "truncate");
+  await session.controller.flush();
+  assert.equal(truncate.mock.callCount(), 0);
+  assert.deepEqual(
+    (await SessionController.resume(session)).leadAgentState.messages,
+    reader.leadAgentState.messages,
+  );
+});

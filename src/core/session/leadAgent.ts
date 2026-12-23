@@ -9,6 +9,7 @@ export function createLeadAgent(options: {
   workspaceRoot: string;
   app: AppContext;
   leadAgent?: Agent | undefined;
+  allowedTools?: readonly string[] | undefined;
   checkPermission?: CheckPermissionFn | undefined;
   provider?: Provider | undefined;
   messages?: Message[] | undefined;
@@ -20,10 +21,12 @@ export function createLeadAgent(options: {
       options.messages,
       options.checkPermission,
       options.provider,
+      options.allowedTools,
     );
   }
   return new Agent({
     id: "lead",
+    allowedTools: options.allowedTools,
     system: buildSystemPrompt(buildPromptContext(options.app)),
     workspaceRoot: options.workspaceRoot,
     toolRuntime: options.app.toolRuntime,
@@ -40,6 +43,7 @@ export function bindLeadAgentToApp(
   messages?: Message[] | undefined,
   checkPermission?: CheckPermissionFn | undefined,
   provider?: Provider | undefined,
+  allowedTools?: readonly string[] | undefined,
 ): Agent {
   return new Agent({
     id: agent.id,
@@ -49,7 +53,9 @@ export function bindLeadAgentToApp(
     timeoutMs: agent.timeoutMs,
     system: agent.system,
     workspaceRoot: agent.workspaceRoot,
-    allowedTools: agent.allowedTools,
+    allowedTools:
+      allowedTools?.filter((name) => !agent.allowedTools || agent.allowedTools.includes(name)) ??
+      agent.allowedTools,
     toolRuntime: app.toolRuntime,
     hooks: app.hooks,
     checkPermission: checkPermission ?? agent.checkPermission,

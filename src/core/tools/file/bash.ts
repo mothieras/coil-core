@@ -1,3 +1,4 @@
+import type { ToolInvocationContext } from "../input.js";
 import { startManagedProcess } from "./process.js";
 import { isDangerousCommand } from "./shellSafety.js";
 import { builtinTool, type RegisteredTool, type ToolExecutionResult } from "../types.js";
@@ -5,14 +6,18 @@ import { builtinTool, type RegisteredTool, type ToolExecutionResult } from "../t
 async function runBash(
   command: string,
   workspaceRoot: string,
-  signal?: AbortSignal,
+  context?: ToolInvocationContext,
 ): Promise<ToolExecutionResult> {
   if (isDangerousCommand(command)) {
     return { status: "blocked", output: "Dangerous command blocked" };
   }
 
-  const result = await startManagedProcess(command, workspaceRoot, { signal, timeoutMs: 120_000 })
-    .done;
+  const commandProcess = startManagedProcess(command, workspaceRoot, {
+    signal: context?.signal,
+    timeoutMs: 120_000,
+  });
+  context?.retain?.(commandProcess.settled);
+  const result = await commandProcess.done;
   return result.code === 0
     ? { status: "completed", output: result.output }
     : {
@@ -34,6 +39,6 @@ export function createBashTool(deps: { workspaceRoot: string }): RegisteredTool 
         required: ["command"],
       },
     },
-    (input, context) => runBash(input.command as string, deps.workspaceRoot, context?.signal),
+    (input, context) => runBash(input.command as string, deps.workspaceRoot, context),
   );
 }

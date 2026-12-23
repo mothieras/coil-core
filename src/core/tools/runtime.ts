@@ -92,7 +92,6 @@ export class ToolRuntime {
       if (!result) {
         context?.onDispatch?.();
         result = await handler(validated, context);
-        throwIfAborted(context?.signal);
       }
       if (
         result.status === "cancelled" ||
@@ -103,13 +102,29 @@ export class ToolRuntime {
           result.stopReason ?? (result.status === "timeout" ? "timeout" : "aborted"),
           `tool:${context?.toolCallId ?? name}`,
           result.status === "unconfirmed" ? "unconfirmed" : "confirmed",
+          { cause: new Error(redactToolDiagnostic(result.output)) },
         );
+      throwIfAborted(context?.signal);
       return result.status === "completed"
         ? result
         : { ...result, output: redactToolDiagnostic(result.output) };
     } catch (error) {
       if (error instanceof ExecutionStoppedError) throw error;
-      throwIfAborted(context?.signal);
+      if (context?.signal?.aborted) {
+        if (
+          error === context.signal.reason ||
+          (error instanceof Error && error.name === "AbortError")
+        )
+          throwIfAborted(context.signal);
+        throw new ExecutionStoppedError(
+          context.signal.reason instanceof ExecutionStoppedError
+            ? context.signal.reason.reason
+            : "aborted",
+          "tool:" + (context.toolCallId ?? name),
+          "unconfirmed",
+          { cause: error },
+        );
+      }
       if (error instanceof ToolExecutionError)
         return { status: error.status, output: error.message };
       if (error instanceof ToolInvocationError) throw error;

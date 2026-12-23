@@ -1,9 +1,9 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { fileToolFailure } from "../errors.js";
 
 import { builtinTool, type RegisteredTool, type ToolExecutionResult } from "../types.js";
-import { safePath } from "./safePath.js";
+import { safePath, writeCheckedFile } from "./safePath.js";
 
 async function runWriteFile(
   pathArg: string,
@@ -14,8 +14,11 @@ async function runWriteFile(
     const filePath = await safePath(pathArg, workspaceRoot);
     const parentDir = path.dirname(filePath);
     await mkdir(parentDir, { recursive: true });
-    await writeFile(filePath, content, "utf8");
-    return { status: "completed", output: `Wrote ${content.length} bytes to ${pathArg}` };
+    await writeCheckedFile(filePath, content);
+    return {
+      status: "completed",
+      output: `Wrote ${Buffer.byteLength(content)} bytes to ${pathArg}`,
+    };
   } catch (e) {
     return fileToolFailure(e);
   }

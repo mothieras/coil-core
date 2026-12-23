@@ -1,3 +1,4 @@
+import { summarizeLifecycleText } from "../agent/lifecycleSummary.js";
 import type { RunCleanupResult } from "../agent/run.js";
 
 export const CLEANUP_TIMEOUT_MS = 5_000;
@@ -68,6 +69,7 @@ export async function cancellableDelay(ms: number, signal?: AbortSignal): Promis
 /** Retains actual completion independently from callers that stop waiting. */
 export class ExecutionScope {
   readonly controller = new AbortController();
+  private readonly retained = new Set<Promise<unknown>>();
   private readonly pending = new Map<Promise<unknown>, string>();
   private readonly waitErrors = new WeakSet<ExecutionStoppedError>();
   private readonly errors: string[] = [];
@@ -89,7 +91,11 @@ export class ExecutionScope {
             !(error instanceof ExecutionStoppedError) &&
             !(error instanceof Error && error.name === "AbortError"))
         ) {
-          this.errors.push(`${resource}: ${String(error)}`);
+          const detail =
+            error instanceof ExecutionStoppedError && error.cause instanceof Error
+              ? error.cause
+              : error;
+          this.errors.push(`${resource}: ${summarizeLifecycleText(String(detail))}`);
         }
       },
     );
@@ -111,21 +117,36 @@ export class ExecutionScope {
     }
   }
 
-  async settled(): Promise<void> {
+  /** Actual resource lifetimes can outlast the bounded stop notification. */
+  retain(operation: Promise<unknown>): void {
+    this.retained.add(operation);
+    const release = () => this.retained.delete(operation);
+    void operation.then(release, release);
+  }
+
+  private async waitForOutcomes(): Promise<void> {
     while (this.pending.size) await Promise.allSettled([...this.pending.keys()]);
+  }
+
+  async settled(): Promise<void> {
+    if (this.pending.size) await this.waitForOutcomes();
+    while (this.retained.size) await Promise.allSettled([...this.retained]);
   }
 
   async cleanup(deadlineAt: number): Promise<RunCleanupResult> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        this.settled(),
+        this.waitForOutcomes(),
         new Promise<void>((resolve) => {
           timer = setTimeout(resolve, Math.max(0, deadlineAt - Date.now()));
         }),
       ]);
       return {
-        status: this.pending.size || this.errors.length ? "unconfirmed" : "confirmed",
+        status:
+          this.pending.size || this.retained.size || this.errors.length
+            ? "unconfirmed"
+            : "confirmed",
         resources: [...this.pending.values()],
         errors: [...this.errors],
       };

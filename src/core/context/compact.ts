@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { throwIfAborted } from "../loop/cancellation.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -93,9 +94,13 @@ async function saveTranscript(messages: Message[], workspaceRoot: string): Promi
   const dir = transcriptStatePath(workspaceRoot);
   await mkdir(dir, { recursive: true });
 
-  const transcriptPath = join(dir, `transcript_${Date.now()}.jsonl`);
+  const transcriptPath = join(dir, `transcript_${Date.now()}_${randomUUID()}.jsonl`);
   const lines = messages.map((msg) => JSON.stringify(msg));
-  await writeFile(transcriptPath, `${lines.join("\n")}\n`, "utf8");
+  await writeFile(transcriptPath, `${lines.join("\n")}\n`, {
+    encoding: "utf8",
+    flag: "wx",
+    mode: 0o600,
+  });
 
   return transcriptPath;
 }
@@ -163,27 +168,26 @@ function messageToMarkdown(message: Message, index: number): string {
   ].join("\n");
 }
 
-function recentMessagesForSummary(messages: Message[], maxChars: number): Message[] {
-  const selected: Message[] = [];
-  let total = 0;
+const GOAL = "Initial goal and constraints:\n";
+const PREVIOUS = "\nPrevious summary:\n";
+const SUMMARY = "Continue from this compressed state:\n\n";
 
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const msg = messages[i];
-    if (!msg) continue;
+function bounded(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const marker = "\n[… omitted, see transcript …]\n";
+  const half = Math.floor((limit - marker.length) / 2);
+  return text.slice(0, half) + marker + text.slice(-half);
+}
 
-    const msgText = messageToMarkdown(msg, i);
-    if (selected.length > 0 && total + msgText.length > maxChars) break;
-
-    selected.unshift(msg);
-    total += msgText.length;
-    if (total >= maxChars) break;
-  }
-
-  while (selected.length > 1 && selected[0]?.role === "toolResult") {
-    selected.shift();
-  }
-
-  return selected;
+/** Carry the original goal and only the latest summary across repeated compactions. */
+function anchors(messages: Message[]): string {
+  const first = messages.find((message) => message.role === "user");
+  if (!first) return "";
+  const text = typeof first.content === "string" ? first.content : textOf(first.content);
+  if (!text.startsWith("[Conversation compressed]")) return GOAL + bounded(text, 4000);
+  const [header, summary] = text.split(SUMMARY, 2);
+  const goal = header?.split(GOAL)[1]?.split(PREVIOUS)[0]?.trim();
+  return (goal ? GOAL + bounded(goal, 4000) : "") + PREVIOUS + bounded(summary ?? text, 8000);
 }
 
 export function splitMessagesForAutoCompact(
@@ -220,16 +224,19 @@ export function splitMessagesForAutoCompact(
   };
 }
 
-function formatMessagesForSummary(messages: Message[]): string {
-  const recentMessages = recentMessagesForSummary(messages, SUMMARY_INPUT_CHAR_LIMIT);
-
+function formatMessagesForSummary(messages: Message[], pinned: string): string {
+  let available = SUMMARY_INPUT_CHAR_LIMIT - pinned.length - 1000;
+  const parts: string[] = [];
+  for (let i = messages.length - 1; i >= 0 && available > 100; i--) {
+    const text = bounded(messageToMarkdown(messages[i]!, i), available - 1);
+    parts.push(text);
+    available -= text.length + 1;
+  }
   return [
+    pinned,
     "# Conversation Transcript Segment",
-    "",
-    "The following is a recent, complete-message slice of a longer agent session.",
-    "Summarize it for continuity. Preserve concrete task state, file paths, decisions, commands, failures, and next steps.",
-    "",
-    ...recentMessages.map((msg, index) => messageToMarkdown(msg, index)),
+    "Some history may be omitted. Preserve constraints, task state, paths, decisions, failures and next steps.",
+    ...parts.reverse(),
   ].join("\n");
 }
 
@@ -238,7 +245,7 @@ async function summarizeConversation(
   generate: TextGenerator,
   signal?: AbortSignal,
 ): Promise<string> {
-  const { text } = await generate(
+  const { text, stopReason } = await generate(
     [
       "Summarize this conversation for continuity.",
       "Include:",
@@ -253,7 +260,7 @@ async function summarizeConversation(
     { maxTokens: 2000, signal },
   );
 
-  return text === "" ? "No summary generated." : text;
+  return stopReason !== undefined && stopReason !== "stop" ? "" : text.trim();
 }
 
 async function compactMessagesWithResult(
@@ -271,11 +278,17 @@ async function compactMessagesWithResult(
     messages,
     RECENT_RAW_CHAR_LIMIT,
   );
-  const messagesToSummarize = oldMessages.length > 0 ? oldMessages : messages;
-  const messagesToPreserve = oldMessages.length > 0 ? recentMessages : [];
-  const summaryInput = formatMessagesForSummary(messagesToSummarize);
+  // If one message or its tool batch exceeds the raw budget, summarize
+  // that batch too. Never leave a detached tool result in the active window.
+  const keepRecent =
+    oldMessages.length > 0 && JSON.stringify(recentMessages).length <= RECENT_RAW_CHAR_LIMIT;
+  const messagesToSummarize = keepRecent ? oldMessages : messages;
+  const messagesToPreserve = keepRecent ? recentMessages : [];
+  const pinned = anchors(messagesToSummarize);
+  const summaryInput = formatMessagesForSummary(messagesToSummarize, pinned);
   const summary = await summarizeConversation(summaryInput, generate ?? textGenerator(), signal);
   throwIfAborted(signal);
+  if (!summary) return { compacted: false, transcriptPath };
   if (
     messages.length !== original.length ||
     original.some((message, index) => messages[index] !== message)
@@ -296,7 +309,8 @@ async function compactMessagesWithResult(
         `Full transcript: ${transcriptPath}`,
         `Recent raw messages preserved after this summary: ${messagesToPreserve.length}`,
         "",
-        "Continue from this compressed state:",
+        pinned,
+        SUMMARY.trimEnd(),
         "",
         summary,
       ].join("\n"),

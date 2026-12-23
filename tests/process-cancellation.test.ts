@@ -98,3 +98,34 @@ test("managed process timeout escalates a TERM-ignoring shell", { timeout: 10_00
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test(
+  "managed timeout releases the caller before the actual group exits",
+  { timeout: 8000 },
+  async (t) => {
+    const managed = startManagedProcess("sleep 4.5", process.cwd(), { timeoutMs: 25 });
+    const kill = process.kill.bind(process);
+    t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
+      if (pid === -managed.pid! && signal !== 0)
+        throw Object.assign(new Error("denied"), { code: "EPERM" });
+      return kill(pid, signal);
+    });
+    try {
+      await assert.rejects(managed.done, { reason: "timeout", confirmation: "unconfirmed" });
+      assert.equal(kill(-managed.pid!, 0), true);
+      await managed.settled;
+      assert.throws(() => kill(-managed.pid!, 0), { code: "ESRCH" });
+    } finally {
+      try {
+        kill(-managed.pid!, "SIGKILL");
+      } catch (error) {
+        assert.equal((error as NodeJS.ErrnoException).code, "ESRCH");
+      }
+    }
+  },
+);
+
+test("managed stdout and stderr decode split UTF-8 independently", async () => {
+  const command = String.raw`printf '\344'; printf '\346' >&2; sleep 0.05; printf '\270\255'; sleep 0.05; printf '\226\207' >&2`;
+  assert.equal((await startManagedProcess(command, process.cwd()).done).output, "中文");
+});

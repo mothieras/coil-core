@@ -1,8 +1,8 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { fileToolFailure } from "../errors.js";
 
 import { builtinTool, type RegisteredTool, type ToolExecutionResult } from "../types.js";
-import { safePath } from "./safePath.js";
+import { safePath, writeCheckedFile } from "./safePath.js";
 
 async function runEditFile(
   pathArg: string,
@@ -16,7 +16,10 @@ async function runEditFile(
     if (!content.includes(oldText)) {
       return { status: "error", output: "Text not found in the target file." };
     }
-    await writeFile(filePath, content.replace(oldText, newText), "utf8");
+    await writeCheckedFile(
+      filePath,
+      content.replace(oldText, () => newText),
+    );
     return { status: "completed", output: `Edited ${pathArg}` };
   } catch (e) {
     return fileToolFailure(e);

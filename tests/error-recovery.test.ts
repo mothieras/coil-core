@@ -413,3 +413,24 @@ test("decideRecovery aborts instead of continuing truncated toolCall output", ()
   assert.equal(action.type, "abort");
   assert.match(action.message, /truncated.*toolCall/i);
 });
+
+test("agentLoop clamps every call to the current model including fallback and length retries", async () => {
+  const provider = fakeProvider(
+    () => {
+      if (provider.calls.length <= 3)
+        throw { status: 529, headers: new Headers({ "retry-after-ms": "1" }) };
+      return textResponse("done", provider.calls.length === 4 ? "length" : "stop");
+    },
+    {
+      model: { ...testModel(), maxTokens: 1024 },
+      fallbackModel: { ...testModel("small"), maxTokens: 512 },
+    },
+  );
+  await agentLoop(
+    new Agent({ toolRuntime: emptyRuntime as never, provider, messages: [userMessage("hi")] }),
+  );
+  assert.deepEqual(
+    provider.calls.map((call) => call.options?.maxTokens),
+    [1024, 1024, 1024, 512, 512],
+  );
+});

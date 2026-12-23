@@ -81,6 +81,10 @@ function isOverloadedError(error: unknown): boolean {
 function isTransientNetworkError(error: unknown): boolean {
   const e = error as { code?: string; name?: string; message?: string; status?: number };
   if (typeof e.status === "number") return false;
+  const cause =
+    error instanceof Error
+      ? (error.cause as { code?: unknown; name?: unknown } | undefined)
+      : undefined;
 
   const transientCodes = new Set([
     "ECONNRESET",
@@ -92,9 +96,10 @@ function isTransientNetworkError(error: unknown): boolean {
     "ENOTFOUND",
     "EAI_AGAIN",
   ]);
-  if (typeof e.code === "string" && transientCodes.has(e.code)) return true;
+  const code = e.code ?? cause?.code;
+  if (typeof code === "string" && transientCodes.has(code)) return true;
 
-  const name = typeof e.name === "string" ? e.name.toLowerCase() : "";
+  const name = String(cause?.name ?? e.name ?? "").toLowerCase();
   if (name.includes("apiconnection")) return true;
 
   // pi-ai collapses transport failures into a message ("fetch failed",

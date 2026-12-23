@@ -1,3 +1,4 @@
+import { forceCompactWithResult } from "../src/core/context/compact.js";
 import { testToolInvoker } from "./helpers/tools.js";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -218,4 +219,41 @@ test("agentLoop feeds real usage into the next compaction check", async () => {
   const first = agent.messages[0];
   assert.ok(first);
   assert.doesNotMatch(JSON.stringify(first), /\[Conversation compressed\]/);
+});
+
+test("compaction retains goals and prior summary, bounds oversized input and ignores unusable summaries", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "compact-pin-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const messages: Message[] = [
+    userMessage("PIN 禁止覆盖"),
+    ...Array.from({ length: 12 }, () => userMessage("x".repeat(10000))),
+  ];
+  const summarize: TextGenerator = async (prompt) => {
+    assert.ok(prompt.length <= 80000);
+    assert.match(prompt, /PIN 禁止覆盖/);
+    return { text: "previous fact", usage: ZERO_USAGE };
+  };
+  const first = await forceCompactWithResult(messages, dir, "first", summarize);
+  assert.ok(first.compacted);
+  assert.match(JSON.stringify(messages[0]), /PIN 禁止覆盖/);
+  messages.push(...Array.from({ length: 12 }, () => userMessage("y".repeat(10000))));
+  await forceCompactWithResult(messages, dir, "again", async (prompt) => {
+    assert.match(prompt, /previous fact/);
+    return summarize(prompt);
+  });
+  const huge = [userMessage("PIN 禁止覆盖" + "字".repeat(90000))];
+  const original = structuredClone(huge);
+  for (const response of [{ text: "   " }, { text: "partial", stopReason: "length" as const }]) {
+    const result = await forceCompactWithResult(huge, dir, "skip", async (prompt) => {
+      assert.ok(prompt.length <= 80000);
+      return { ...response, usage: ZERO_USAGE };
+    });
+    assert.equal(result.compacted, false);
+    assert.deepEqual(huge, original);
+  }
+  t.mock.method(Date, "now", () => 42);
+  const [a, b] = await Promise.all(
+    [huge, structuredClone(huge)].map((m) => forceCompactWithResult(m, dir, "race", summarize)),
+  );
+  assert.notEqual(a!.transcriptPath, b!.transcriptPath);
 });

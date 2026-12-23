@@ -198,3 +198,30 @@ test(
     assert.equal(resumed.appContext.inbox.captureResults()[0]?.delivered, false);
   },
 );
+
+test("cancelRun persists settled result suppression before returning without suppressing another run", async (t) => {
+  const { controller, resume } = await create(t);
+  const { run } = await controller.handleUserMessage("run");
+  for (const ownerRunId of [run.id, "other"]) {
+    const id = ownerRunId === run.id ? "job" : "other";
+    controller.appContext.inbox.settle({
+      id,
+      kind: "subagent",
+      status: "completed",
+      result: "inspectable",
+      ownerRunId,
+      record: { id, status: "completed", promptSummary: "work" },
+    });
+  }
+  await controller.flush();
+  await controller.cancelRun(run.id);
+  const reader = await resume();
+  assert.deepEqual(
+    reader.appContext.inbox.getResults().map((n) => n.id),
+    ["job", "other"],
+  );
+  assert.deepEqual(
+    reader.appContext.inbox.drainNotifications().map((n) => n.id),
+    ["other"],
+  );
+});

@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
-import { sessionPath, sessionStatePath } from "../../state/paths.js";
+import { safeSegment, sessionPath, sessionStatePath } from "../../state/paths.js";
 import type {
   ConversationMessage,
   SessionEvent,
@@ -58,9 +58,9 @@ export class SessionStore {
   }
 
   async writeReport(sessionId: string, fileName: string, content: string): Promise<string> {
+    const reportPath = path.join(this.pathForSession(sessionId), safeSegment(fileName));
     await this.ensureSessionDir(sessionId);
-    const reportPath = path.join(this.pathForSession(sessionId), fileName);
-    await fs.writeFile(reportPath, content, "utf8");
+    await writeAtomic(reportPath, content);
     return reportPath;
   }
 

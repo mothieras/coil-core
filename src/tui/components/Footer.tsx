@@ -115,7 +115,7 @@ export function formatTaskSummary(tasks: readonly TaskProjection[]): string | nu
 function footerHint(phase: TurnPhase, busy: boolean, width: number): string {
   if (phase === "closing") return "Stopping owned work and saving session.";
   if (phase === "close-failed")
-    return "Session closed to new work. Inspect cleanup errors before exiting.";
+    return "Close failed · Ctrl+D again to force exit (code 1). Save unconfirmed.";
   if (!busy) {
     return width < 72 ? "/ commands · Ctrl+D quit" : "/ commands · ↑↓ prompts · Ctrl+D quit";
   }

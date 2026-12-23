@@ -1,3 +1,7 @@
+import { createPermissionChecker } from "../src/core/permission/permission.js";
+import { createWriteFileTool } from "../src/core/tools/file/write.js";
+import { createEditFileTool } from "../src/core/tools/file/edit.js";
+import { mkdir, symlink, readFile, access } from "node:fs/promises";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -200,3 +204,52 @@ test(
     });
   },
 );
+
+test("foreground and background shell use the same deny and approval policy", async () => {
+  let asked = 0;
+  const check = createPermissionChecker(process.cwd(), async () => {
+    asked++;
+    return false;
+  });
+  for (const command of ["rm demo-file", "sudo id", "echo ok"]) {
+    const results = await Promise.all(
+      ["bash", "background_run"].map((toolName) =>
+        check({
+          toolName,
+          input: { command },
+          permissionId: "a",
+          agentKind: "lead",
+          agentId: "a",
+          runId: "r",
+          toolCallId: "t",
+        }),
+      ),
+    );
+    assert.deepEqual(results[0], results[1]);
+    assert.equal(results[0]?.allowed, command === "echo ok");
+  }
+  assert.equal(asked, 2);
+});
+
+test("file tools reject dangling external symlinks and edit only the first match literally", async (t) => {
+  const { dir, runtime } = await fixture(t);
+  const workspaceRoot = path.join(dir, "inside");
+  await mkdir(workspaceRoot);
+  runtime.registerTool(createWriteFileTool({ workspaceRoot }));
+  runtime.registerTool(createEditFileTool({ workspaceRoot }));
+  const target = path.join(dir, "outside");
+  await symlink(target, path.join(workspaceRoot, "link"));
+  assert.equal(
+    (await runtime.invokeTool("write_file", { path: "link", content: "oops" })).status,
+    "error",
+  );
+  assert.equal(
+    (await runtime.invokeTool("edit_file", { path: "link", old_text: "a", new_text: "b" })).status,
+    "error",
+  );
+  await assert.rejects(access(target), { code: "ENOENT" });
+  await runtime.invokeTool("write_file", { path: "good", content: "OLD OLD" });
+  const text = "$& $$ 中文";
+  await runtime.invokeTool("edit_file", { path: "good", old_text: "OLD", new_text: text });
+  assert.equal(await readFile(path.join(workspaceRoot, "good"), "utf8"), text + " OLD");
+});

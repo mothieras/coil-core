@@ -64,13 +64,16 @@ export class SessionPersistence {
     if (this.failure) throw this.failure.cause;
   }
 
-  confirm(record: () => void, signal?: AbortSignal): Promise<void> {
+  confirm(record: () => void, signal?: AbortSignal, admit?: () => void): Promise<void> {
     return this.enqueue(async () => {
       this.assertWritable();
       throwIfAborted(signal);
+      admit?.();
       try {
         record();
-        await this.commit();
+        await this.journal.exclusive(async () => {
+          await this.commit();
+        });
       } catch (cause) {
         this.failure = { cause };
         throw cause;
@@ -78,21 +81,26 @@ export class SessionPersistence {
     });
   }
 
-  flush(retry = false): Promise<void> {
+  flush(retry = false, views: "all" | "metadata" = "all"): Promise<void> {
     return this.enqueue(async () => {
       if (!retry) this.assertWritable();
-      let batch: Batch;
+      let confirmed = false;
       try {
-        batch = await this.commit();
+        await this.journal.exclusive(async () => {
+          const batch = await this.commit();
+          confirmed = true;
+          // Keep cache publication inside the writer lock. A failed view
+          // can be refreshed independently of the committed authority.
+          if (batch.snapshot.session) await this.store.create(batch.snapshot.session);
+          if (views === "metadata") return;
+          await this.store.saveConversation(this.sessionId, batch.snapshot.conversationMessages);
+          await this.store.saveLeadMessages(this.sessionId, batch.lead.messages);
+          await this.store.saveSnapshot(this.sessionId, batch.snapshot);
+        });
       } catch (cause) {
-        this.failure ??= { cause };
+        if (!confirmed) this.failure ??= { cause };
         throw cause;
       }
-      // These views can lag after a failed write. Resume only reads the journal.
-      if (batch.snapshot.session) await this.store.create(batch.snapshot.session);
-      await this.store.saveConversation(this.sessionId, batch.snapshot.conversationMessages);
-      await this.store.saveLeadMessages(this.sessionId, batch.lead.messages);
-      await this.store.saveSnapshot(this.sessionId, batch.snapshot);
     });
   }
 

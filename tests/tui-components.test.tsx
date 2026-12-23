@@ -512,7 +512,12 @@ test("permission keyboard selection denies without interrupting the run", async 
   await waitForInput();
   app.stdin.write("\r");
   await waitForInput();
-  assert.deepEqual(decisions, [false, false, true]);
+  assert.deepEqual(decisions, [false, false, false]);
+  app.stdin.write("\x1b[A");
+  await waitForInput();
+  app.stdin.write("\r");
+  await waitForInput();
+  assert.deepEqual(decisions, [false, false, false, true]);
   app.unmount();
 });
 
@@ -646,4 +651,22 @@ test("long drafts remain pageable without changing their text or submitting", as
   assert.equal(edits, 0);
   assert.equal(submits, 0);
   app.unmount();
+});
+
+test("permission preview keeps the middle and end of long shell commands", () => {
+  const command = "start " + "a".repeat(200) + " MIDDLE " + "b".repeat(300) + " END";
+  const app = render(
+    <PermissionModal
+      request={{ id: "long", toolName: "background_run", reason: "review", input: { command } }}
+      width={45}
+      onDecision={() => {}}
+    />,
+  );
+  try {
+    const frame = app.lastFrame() ?? "";
+    assert.match(frame, /MIDDLE/);
+    assert.ok(frame.replace(/\s+/g, "").includes(command.replace(/\s+/g, "")));
+  } finally {
+    app.unmount();
+  }
 });

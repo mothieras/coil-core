@@ -8,6 +8,7 @@ export type ToolInvocationContext = {
   argumentsError?: string | undefined;
   /** Host gate after validation, before dispatch. Direct runtime callers are trusted hosts. */
   beforeInvoke?: ((input: ToolInput) => Promise<ToolExecutionResult | void>) | undefined;
+  retain?: ((operation: Promise<unknown>) => void) | undefined;
   onDispatch?: (() => void) | undefined;
   toolCallId?: string | undefined;
   toolName: string;

@@ -160,8 +160,9 @@ export function pairRecoveredMessages(
   for (const [index, message] of messages.entries()) {
     if (message.role === "toolResult") {
       missing.delete(message.toolCallId);
-      if (currentBatch === lastToolBatch && unknown.has(message.toolCallId) && !message.isError) {
-        paired.push(recoveredResult(message.toolCallId, message.toolName));
+      if (currentBatch === lastToolBatch && unknown.has(message.toolCallId)) {
+        const replacement = recoveredResult(message.toolCallId, message.toolName);
+        paired.push({ ...replacement, timestamp: message.timestamp });
         continue;
       }
     } else {

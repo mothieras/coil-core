@@ -1,4 +1,4 @@
-import { throwIfAborted } from "../loop/cancellation.js";
+import { throwIfAborted, ExecutionStoppedError } from "../loop/cancellation.js";
 import type {
   Api,
   AssistantMessage,
@@ -78,6 +78,29 @@ export function createPiAiProvider(deps: PiAiProviderDeps = {}): Provider {
         },
       };
 
+      const failure = (message: string, cause?: unknown) => {
+        const thrown = cause as
+          { status?: unknown; headers?: Record<string, string> | Headers } | undefined;
+        const http = captured && captured.status >= 400 ? captured : undefined;
+        const status =
+          typeof thrown?.status === "number" && thrown.status >= 400
+            ? thrown.status
+            : (http?.status ?? httpStatusFromMessage(message));
+        const headers = thrown?.headers;
+        const direct =
+          headers && typeof headers.get === "function"
+            ? (headers as Headers)
+            : headerGetter(headers as Record<string, string> | undefined);
+        const response = headerGetter(http?.headers);
+        return new ProviderRequestError(message, {
+          cause,
+          status,
+          headers:
+            direct && response
+              ? { get: (name) => direct.get(name) ?? response.get(name) }
+              : (direct ?? response),
+        });
+      };
       let message: AssistantMessage;
       try {
         message =
@@ -86,19 +109,14 @@ export function createPiAiProvider(deps: PiAiProviderDeps = {}): Provider {
             : await getModelsCollection().complete(activeModel, context, callOptions);
       } catch (error) {
         throwIfAborted(options?.signal);
-        throw error;
+        if (error instanceof ExecutionStoppedError) throw error;
+        const message = (error as { message?: unknown } | null)?.message;
+        throw failure(typeof message === "string" ? message : String(error), error);
       }
       throwIfAborted(options?.signal);
 
       if (message.stopReason === "error" || message.stopReason === "aborted") {
-        const status = captured?.status ?? httpStatusFromMessage(message.errorMessage);
-        throw new ProviderRequestError(
-          message.errorMessage ?? `Provider request ended with ${message.stopReason}`,
-          {
-            ...(status !== undefined ? { status } : {}),
-            ...(captured !== undefined ? { headers: headerGetter(captured.headers) } : {}),
-          },
-        );
+        throw failure(message.errorMessage ?? "Provider request ended with " + message.stopReason);
       }
       return message;
     },

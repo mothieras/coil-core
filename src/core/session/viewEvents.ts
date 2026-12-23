@@ -209,8 +209,9 @@ export function toSessionViewEvents(
       return [{ ...base(event, "mcp_server_failed"), server: event.server }];
     case "lead_agent_state_saved":
     case "tool_execution_intended":
-    case "tool_execution_recorded":
       return [];
+    case "tool_execution_recorded":
+      return event.uncertain ? [base(event, "recovery_changed")] : [];
   }
 }
 

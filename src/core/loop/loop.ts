@@ -26,6 +26,7 @@ import { createDefaultProvider, textGenerator } from "../providers/index.js";
 import type { ProviderCallOptions } from "../providers/index.js";
 import {
   autoCompactIfNeeded,
+  contextTokens,
   forceCompact,
   microCompact,
   trackerFromUsage,
@@ -230,7 +231,16 @@ async function executeToolUseBlock(options: ToolUseExecutionOptions): Promise<vo
   let intentFailure: { cause: unknown } | undefined;
   let dispatched = false;
   const finish = async (result: ToolExecutionResult, uncertain = false) => {
-    results.push(toolResult(block, result, dispatched));
+    const message = toolResult(block, result, dispatched);
+    if (dispatched && (uncertain || result.status === "unconfirmed")) {
+      message.content = [
+        {
+          type: "text",
+          text: "结果未知。 Previous execution outcome is unknown. Do not retry without a new user request.",
+        },
+      ];
+    }
+    results.push(message);
     emitToolFinished(loopOptions, block, source, {
       status: result.status,
       dispatched,
@@ -373,6 +383,7 @@ async function executeToolUseBlock(options: ToolUseExecutionOptions): Promise<vo
         signal: loopOptions.signal,
         argumentsError: block.argumentsError,
         beforeInvoke,
+        retain: (operation) => loopOptions.scope?.retain(operation),
         onDispatch: () => {
           dispatched = true;
         },
@@ -505,6 +516,7 @@ async function agentLoopInner(agent: Agent, options: AgentLoopOptions): Promise<
 
   const tools = agent.getToolDefinitions();
   const system = agent.system;
+  const promptOverhead = Math.ceil(JSON.stringify({ system, tools }).length / 4);
   const hooks = agent.hooks;
   const maxTurns = agent.maxTurns;
 
@@ -561,7 +573,14 @@ async function agentLoopInner(agent: Agent, options: AgentLoopOptions): Promise<
       let outcome: LLMOutcome;
       try {
         throwIfAborted(options.signal);
-        const callOptions: ProviderCallOptions = { maxTokens, signal: options.signal };
+        const remaining =
+          activeModel.contextWindow -
+          contextTokens(messages, usageTracker) -
+          (usageTracker ? 0 : promptOverhead);
+        const callOptions: ProviderCallOptions = {
+          maxTokens: Math.min(maxTokens, activeModel.maxTokens, Math.max(1, remaining)),
+          signal: options.signal,
+        };
         const timeout = remainingMs(deadlineAt);
         if (timeout !== undefined) callOptions.timeoutMs = timeout;
         const response = await waitForOperation(
@@ -666,6 +685,19 @@ async function agentLoopInner(agent: Agent, options: AgentLoopOptions): Promise<
           content: stopContent(response.error),
         };
       }
+      const calls = response.content.filter(
+        (block): block is ToolCall => block.type === "toolCall",
+      );
+      if (new Set(calls.map((call) => call.id)).size !== calls.length)
+        return {
+          stopReason: "error",
+          content: stopContent("Provider returned duplicate tool call IDs."),
+        };
+      if (response.stopReason === "toolUse" && !calls.length)
+        return {
+          stopReason: "error",
+          content: stopContent("Provider returned toolUse without tool calls."),
+        };
       turns += 1;
 
       messages.push(response);
@@ -687,14 +719,6 @@ async function agentLoopInner(agent: Agent, options: AgentLoopOptions): Promise<
       }
 
       const results: ToolResultMessage[] = [];
-      const calls = response.content.filter(
-        (block): block is ToolCall => block.type === "toolCall",
-      );
-      if (!calls.length)
-        return {
-          stopReason: "error",
-          content: stopContent("Provider returned toolUse without tool calls."),
-        };
       try {
         for (const block of calls) {
           throwIfAborted(options.signal);
@@ -721,10 +745,29 @@ async function agentLoopInner(agent: Agent, options: AgentLoopOptions): Promise<
         throw error;
       }
 
+      messages.push(...results);
       const followups: UserMessage[] = [];
-      const payload: ToolResultsReadyPayload = { results, followups };
+      const payload: ToolResultsReadyPayload = { results: structuredClone(results), followups };
       hooks?.emitEffect("ToolResultsReady", payload);
-      messages.push(...payload.results, ...payload.followups);
+      for (const message of followups) {
+        if (
+          message?.role !== "user" ||
+          !Number.isFinite(message.timestamp) ||
+          !(
+            typeof message.content === "string" ||
+            (Array.isArray(message.content) &&
+              message.content.every(
+                (part) =>
+                  (part?.type === "text" && typeof part.text === "string") ||
+                  (part?.type === "image" &&
+                    typeof part.data === "string" &&
+                    typeof part.mimeType === "string"),
+              ))
+          )
+        )
+          throw new Error("ToolResultsReady only accepts user followups");
+      }
+      messages.push(...structuredClone(followups));
     }
   } catch (error) {
     if (error instanceof ExecutionStoppedError)

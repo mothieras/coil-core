@@ -77,8 +77,7 @@ export class BackgroundManager {
           record.resultSummary = String(error);
         },
       )
-      .then(() => {
-        task.active = false;
+      .then(async () => {
         record.finishedAt = new Date().toISOString();
         this.inbox.settle({
           id,
@@ -88,6 +87,8 @@ export class BackgroundManager {
           record: { ...record },
           ownerRunId: record.runId,
         });
+        await process.settled;
+        task.active = false;
       });
     if (context?.runId)
       this.ownWork?.(context.runId, {

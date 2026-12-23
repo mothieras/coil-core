@@ -12,6 +12,7 @@ import type { AskUserFn, CheckPermissionFn } from "./types.js";
 // Treat this list as a "don't shoot yourself in the foot" reminder, not a
 // sandbox. If you need real security, run the agent in a container or VM.
 
+const SHELL_TOOLS = ["bash", "background_run"];
 const DENY_LIST = ["rm -rf /", "sudo", "shutdown", "reboot", "mkfs", "dd if=", "> /dev/sda"];
 
 function checkDenyList(command: string): string | null {
@@ -49,7 +50,7 @@ const RULES: Rule[] = [
     message: "Writing outside workspace",
   },
   {
-    tools: ["bash"],
+    tools: SHELL_TOOLS,
     check: (input) => {
       const cmd = (input.command as string) ?? "";
       const keywords = ["rm ", "> /etc/", "chmod 777", "pkill", "kill -9"];
@@ -79,7 +80,7 @@ export function createPermissionChecker(workspace: string, askUser: AskUserFn): 
     throwIfAborted(context.signal);
     const { toolName, input } = context;
     // Gate 1: hard deny
-    if (toolName === "bash") {
+    if (SHELL_TOOLS.includes(toolName)) {
       const denyReason = checkDenyList((input.command as string) ?? "");
       if (denyReason) {
         return { allowed: false, reason: denyReason };

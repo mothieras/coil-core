@@ -35,17 +35,22 @@ export class AsyncWorkInbox {
   private suppressFuture = false;
   private readonly listeners = new Set<AsyncWorkListener>();
 
-  suppress(kind: AsyncWorkKind, id: string): void {
+  suppress(kind: AsyncWorkKind, id: string): boolean {
     const identity = key(kind, id);
     this.suppressed.add(identity);
     const result = this.results.get(identity);
-    if (result) result.suppressed = true;
+    if (!result || result.suppressed) return false;
+    result.suppressed = true;
+    return true;
   }
 
-  suppressRun(runId: string): void {
+  suppressRun(runId: string): boolean {
+    let changed = false;
     for (const notification of [...this.running.values(), ...this.getResults()]) {
-      if (notification.ownerRunId === runId) this.suppress(notification.kind, notification.id);
+      if (notification.ownerRunId === runId && this.suppress(notification.kind, notification.id))
+        changed = true;
     }
+    return changed;
   }
 
   suppressAll(): void {

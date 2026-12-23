@@ -1,4 +1,6 @@
 import React from "react";
+import { createInterface } from "node:readline/promises";
+import { SessionOwner } from "./sessionOwner.js";
 import { useApp } from "ink";
 import { createPermissionChecker } from "../core/permission/permission.js";
 import type { CheckPermissionFn } from "../core/permission/types.js";
@@ -21,8 +23,40 @@ export async function runTui(): Promise<void> {
     workspaceRoot,
     (toolName, input, reason, context) => bridge.request(toolName, input, reason, context),
   );
+  let approvedConfig: string | undefined;
+  let declined = false;
   const loadProviders = (): Promise<ToolProviderLoadResult[]> =>
-    loadConfiguredMcpTools(workspaceRoot);
+    loadConfiguredMcpTools(workspaceRoot, {
+      projectMcp: !declined && !process.argv.includes("--no-project-mcp"),
+      approve: async (servers) => {
+        const config = JSON.stringify(servers);
+        if (approvedConfig !== undefined) {
+          if (config !== approvedConfig)
+            throw new Error("Project MCP configuration changed. Restart to review it.");
+          return true;
+        }
+        if (!servers.length) {
+          approvedConfig = config;
+          return true;
+        }
+        if (!process.stdin.isTTY || !process.stdout.isTTY) return false;
+        const prompt = createInterface({ input: process.stdin, output: process.stdout });
+        try {
+          console.log("Project MCP · " + JSON.stringify(workspaceRoot + "/.coil/config/mcp.json"));
+          for (const { name, command, args, env } of servers)
+            console.log(JSON.stringify({ name, command, args, envKeys: Object.keys(env ?? {}) }));
+          const answer = await prompt.question("Start these local processes? [y/N] ");
+          if (answer.trim().toLowerCase() !== "y") {
+            declined = true;
+            return false;
+          }
+          approvedConfig = config;
+          return true;
+        } finally {
+          prompt.close();
+        }
+      },
+    });
 
   const providers = await loadProviders();
   let controller: SessionController;
@@ -39,6 +73,7 @@ export async function runTui(): Promise<void> {
     throw error;
   }
 
+  const owner = new SessionOwner(controller);
   try {
     controller.registerRuntimeHooks();
 
@@ -50,8 +85,12 @@ export async function runTui(): Promise<void> {
         checkPermission,
         bridge,
         initialController: controller,
+        owner,
         loadProviders,
-        onExit: () => exit(),
+        onExit: (code) =>
+          code
+            ? exit(new Error("Forced exit after session close failed. Save unconfirmed."))
+            : exit(),
         modelConnection,
       });
       return <App session={session} />;
@@ -61,9 +100,8 @@ export async function runTui(): Promise<void> {
     await instance.waitUntilExit();
     // /exit and Ctrl+C both await useSession.shutdown() before Root requests exit.
   } finally {
-    // Normal exits already close the active controller. This covers startup or
-    // render failures and is idempotent for the original controller.
-    await controller.close().catch(() => undefined);
+    // Also close the active or switching controller after render failures.
+    await owner.close().catch(() => undefined);
   }
 }
 

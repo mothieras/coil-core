@@ -226,13 +226,24 @@ export function leadAgentStateSavedEvent(
   sessionId: string,
   leadMessages: readonly Message[],
   updatedAt: string,
+  previous: readonly LeadAgentMessageProjection[] = [],
 ): LeadAgentStateSavedEvent {
+  const messages = leadMessages.map(summarizeLeadAgentMessage);
+  let retain = 0;
+  while (
+    retain < messages.length &&
+    retain < previous.length &&
+    messages[retain]!.role === previous[retain]!.role &&
+    messages[retain]!.contentSummary === previous[retain]!.contentSummary
+  )
+    retain++;
   return createSessionEvent<LeadAgentStateSavedEvent>({
     type: "lead_agent_state_saved",
+    ...(retain ? { retain } : {}),
     sessionId,
     state: {
       sessionId,
-      messages: leadMessages.map(summarizeLeadAgentMessage),
+      messages: messages.slice(retain),
       messageCount: leadMessages.length,
       updatedAt,
     },

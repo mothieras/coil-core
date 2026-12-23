@@ -302,3 +302,50 @@ test("createPiAiProvider surfaces truncated output as stopReason length", async 
     assert.equal(result.stopReason, "length");
   });
 });
+
+test("direct reject preserves the same retry decision and its original cause", async () => {
+  const cause = new Error("rejected");
+  const provider = createPiAiProvider({
+    model: testModel(),
+    complete: async (model, _, opts) => {
+      await opts?.onResponse?.({ status: 429, headers: { "Retry-After": "7" } }, model);
+      throw cause;
+    },
+  });
+  await assert.rejects(provider.generate(provider.model, { messages: [], tools: [] }), (error) => {
+    assert.ok(error instanceof ProviderRequestError);
+    assert.equal(error.cause, cause);
+    assert.equal(error.status, 429);
+    const action = decideRecovery({ kind: "error", error }, initialRecoveryState());
+    assert.equal(action.type, "backoff_and_retry");
+    assert.equal(action.delayMs, 7000);
+    return true;
+  });
+});
+
+test("non-error response metadata cannot mask a thrown status or transport failure", async () => {
+  for (const cause of [
+    Object.assign(new Error("server"), { status: 429, headers: { "RETRY-AFTER": "2" } }),
+    Object.assign(new Error("disconnected"), { code: "ECONNRESET" }),
+  ]) {
+    const provider = createPiAiProvider({
+      model: testModel(),
+      complete: async (model, _, opts) => {
+        await opts?.onResponse?.({ status: 200, headers: {} }, model);
+        throw cause;
+      },
+    });
+    await assert.rejects(
+      provider.generate(provider.model, { messages: [], tools: [] }),
+      (error) => {
+        assert.ok(error instanceof ProviderRequestError);
+        assert.equal(error.cause, cause);
+        assert.equal(error.status, "status" in cause ? 429 : undefined);
+        const action = decideRecovery({ kind: "error", error }, initialRecoveryState());
+        assert.equal(action.type, "backoff_and_retry");
+        if ("status" in cause) assert.equal(action.delayMs, 2000);
+        return true;
+      },
+    );
+  }
+});

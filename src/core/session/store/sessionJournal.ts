@@ -6,7 +6,7 @@ import type { SessionEvent } from "../types.js";
 import type { AsyncWorkResultState } from "../../async/asyncWorkInbox.js";
 import { writeAtomic } from "../../state/atomicFile.js";
 
-type ContextRef = { slot: 0 | 1; digest: string };
+type ContextRef = { slot: 0 | 1; digest: string; bytes?: number };
 type JournalHeader = { type: "session_journal"; version: 1; sessionId: string; legacy: boolean };
 type Checkpoint = {
   type: "checkpoint";
@@ -34,7 +34,30 @@ const LEGACY_FILES = [
   JOURNAL,
 ];
 
+const writers = new Map<string, Promise<void>>();
+
 export class SessionJournal {
+  private boundary: Buffer = Buffer.alloc(0);
+  private legacyLog: Buffer | undefined;
+  private retry: Buffer | undefined;
+  private contextBody: Buffer | undefined;
+  private tail: Buffer | undefined;
+
+  /** Serialize the entire transaction, including derived publication. Readers never take the lock. */
+  async exclusive(write: () => Promise<void>): Promise<void> {
+    if (this.offset === 0) await fs.mkdir(this.directory, { recursive: true });
+    const key = await fs.realpath(this.directory);
+    const previous = writers.get(key) ?? Promise.resolve();
+    const operation = previous.then(write);
+    const next = operation.catch(() => {});
+    writers.set(key, next);
+    try {
+      await operation;
+    } finally {
+      if (writers.get(key) === next) writers.delete(key);
+    }
+  }
+
   private readonly file: string;
   private offset = 0;
   private last?: Checkpoint;
@@ -61,6 +84,7 @@ export class SessionJournal {
         throw this.corrupt("journal header missing");
       }
       this.legacy = true;
+      this.legacyLog = bytes;
       return undefined;
     }
     const header = first as Partial<JournalHeader>;
@@ -73,6 +97,7 @@ export class SessionJournal {
     }
 
     this.offset = headerEnd + 1;
+    this.boundary = Buffer.from(bytes.subarray(0, this.offset));
     const events: SessionEvent[] = [];
     let batch: SessionEvent[] = [];
     let start = this.offset;
@@ -85,6 +110,7 @@ export class SessionJournal {
         for (const event of batch) events.push(event);
         batch = [];
         this.last = checkpoint;
+        this.boundary = Buffer.from(bytes.subarray(start, end + 1));
         this.offset = end + 1;
       } else {
         if (
@@ -100,7 +126,10 @@ export class SessionJournal {
       start = end + 1;
     }
     this.discardedBytes = bytes.length - this.offset;
-    if (this.discardedBytes > 0) this.truncatedPrefix = bytes.subarray(0, this.offset);
+    if (this.discardedBytes > 0) {
+      this.truncatedPrefix = bytes.subarray(0, this.offset);
+      this.tail = bytes.subarray(this.offset);
+    }
 
     if (!this.last) {
       // An upgrade can be interrupted after installing the header and before
@@ -109,13 +138,30 @@ export class SessionJournal {
       throw this.corrupt("no complete checkpoint");
     }
 
-    const body = await readIfPresent(this.contextPath(this.last.context.slot));
-    if (!body || hash(body) !== this.last.context.digest) {
+    const ref = this.last.context;
+    const slot = await readIfPresent(this.contextPath(ref.slot));
+    const body = slot?.subarray(0, ref.bytes);
+    if (
+      !body ||
+      (ref.bytes !== undefined && body.length !== ref.bytes) ||
+      hash(body) !== ref.digest
+    ) {
       throw this.corrupt("checkpoint context is missing or damaged");
     }
     let messages: unknown;
     try {
-      messages = JSON.parse(body.toString("utf8"));
+      if (ref.bytes === undefined) {
+        messages = JSON.parse(body.toString("utf8"));
+      } else {
+        // Only the verified prefix is committed. A crash can leave extra bytes.
+        const lines = body.toString("utf8").trimEnd().split("\n");
+        messages = {
+          version: 1,
+          asyncResults: JSON.parse(lines.shift()!),
+          messages: lines.map((line) => JSON.parse(line)),
+        };
+        if (slot?.length === ref.bytes) this.contextBody = body;
+      }
     } catch {
       throw this.corrupt("invalid checkpoint context");
     }
@@ -151,29 +197,22 @@ export class SessionJournal {
     asyncResults: readonly AsyncWorkResultState[] = [],
   ): Promise<void> {
     if (this.offset === 0) await this.initialize();
-    if (this.truncatedPrefix) {
-      await fs.link(this.file, `${this.file}.partial-${randomUUID()}`);
-      await writeAtomic(this.file, this.truncatedPrefix);
-      this.truncatedPrefix = undefined;
-    }
-
-    const body = JSON.stringify(
-      asyncResults.length ? { version: 1, messages, asyncResults } : messages,
+    const previous = this.last;
+    // A checkpoint names a byte prefix of a private JSONL slot. Append only
+    // complete new messages. Rewrites (e.g. compaction) rotate to the other slot.
+    const body = Buffer.from(
+      [JSON.stringify(asyncResults), ...messages.map((message) => JSON.stringify(message))].join(
+        "\n",
+      ) + "\n",
     );
     const digest = hash(body);
-    const previous = this.last;
-    if (
-      events.length === 0 &&
-      previous?.context.digest === digest &&
-      previous.awaitingModel === awaitingModel
-    )
-      return;
-    const context =
-      previous?.context.digest === digest
-        ? previous.context
-        : { slot: previous?.context.slot === 0 ? (1 as const) : (0 as const), digest };
-    if (context !== previous?.context) await writeAtomic(this.contextPath(context.slot), body);
-
+    const extend =
+      this.contextBody && body.subarray(0, this.contextBody.length).equals(this.contextBody);
+    const context: ContextRef = {
+      slot: extend ? previous!.context.slot : previous?.context.slot === 0 ? 1 : 0,
+      digest,
+      bytes: body.length,
+    };
     const rows = events.map((event) => `${JSON.stringify(event)}\n`).join("");
     const checkpointData = {
       type: "checkpoint",
@@ -184,14 +223,58 @@ export class SessionJournal {
     } as const;
     const checkpoint: Checkpoint = { ...checkpointData, digest: checkpointDigest(checkpointData) };
     const encoded = Buffer.from(`${rows}${JSON.stringify(checkpoint)}\n`);
-    await this.appendMissing(encoded);
+    // No slot, archive or cache write until both the generation and the
+    // exact suffix (an observed torn tail or our own retry) are verified.
+    const matched = await this.verifyBoundary(encoded);
+    const saved = extend ? await fs.readFile(this.contextPath(context.slot)) : undefined;
+    if (
+      saved &&
+      this.contextBody &&
+      !saved.subarray(0, this.contextBody.length).equals(this.contextBody)
+    )
+      throw this.corrupt("checkpoint context is missing or damaged");
+    if (this.truncatedPrefix) {
+      await fs.link(this.file, `${this.file}.partial-${randomUUID()}`);
+      await writeAtomic(this.file, this.truncatedPrefix);
+      this.truncatedPrefix = undefined;
+      this.tail = undefined;
+    }
+
+    if (
+      events.length === 0 &&
+      previous?.context.digest === digest &&
+      previous.awaitingModel === awaitingModel
+    )
+      return;
+    if (this.retry && matched === encoded.length) {
+      // The append may already be fully committed. Never truncate its context.
+      const installed = saved ?? (await fs.readFile(this.contextPath(context.slot)));
+      if (!installed.subarray(0, body.length).equals(body))
+        throw this.corrupt("damaged retry context");
+    } else if (saved && this.contextBody) {
+      const start = this.contextBody.length;
+      if (body.length > start) {
+        const file = this.contextPath(context.slot);
+        const size = saved.length;
+        // An earlier failed append can leave bytes beyond the committed prefix.
+        if (size > start) await fs.truncate(file, start);
+        await fs.appendFile(file, body.subarray(start), { flush: true });
+      }
+    } else await writeAtomic(this.contextPath(context.slot), body);
+    this.retry = encoded;
+    await fs.appendFile(this.file, encoded.subarray(matched), { flush: true });
+    this.retry = undefined;
+    this.contextBody = body;
+    this.boundary = Buffer.from(encoded.subarray(Buffer.byteLength(rows)));
     this.offset += encoded.length;
     this.last = checkpoint;
   }
 
   private async initialize(): Promise<void> {
-    await fs.mkdir(this.directory, { recursive: true });
     if (this.legacy) {
+      const current = await readIfPresent(this.file);
+      if (current ? !this.legacyLog?.equals(current) : this.legacyLog)
+        throw this.corrupt("legacy journal changed");
       const archive = path.join(this.directory, `legacy-${randomUUID()}`);
       await fs.mkdir(archive, { mode: 0o700 });
       for (const file of LEGACY_FILES) {
@@ -213,33 +296,35 @@ export class SessionJournal {
     const bytes = Buffer.from(`${JSON.stringify(header)}\n`);
     await writeAtomic(this.file, bytes);
     this.offset = bytes.length;
+    this.boundary = bytes;
   }
 
-  private async appendMissing(bytes: Buffer): Promise<void> {
+  private async verifyBoundary(bytes: Buffer): Promise<number> {
     const file = await fs.open(this.file, "r");
-    let matched: number;
     try {
-      matched = (await file.stat()).size - this.offset;
-      if (matched < 0 || matched > bytes.length) {
-        throw this.corrupt("unexpected journal length while appending");
+      const extra = (await file.stat()).size - this.offset;
+      const allowed = this.tail ?? (this.retry?.equals(bytes) ? bytes : Buffer.alloc(0));
+      if (extra < 0 || extra > allowed.length || (this.tail && extra !== this.tail.length))
+        throw this.corrupt("unexpected bytes after the last checkpoint");
+      const expected = Buffer.concat([this.boundary, allowed.subarray(0, extra)]);
+      const actual = Buffer.alloc(expected.length);
+      let read = 0;
+      while (read < actual.length) {
+        const part = await file.read(
+          actual,
+          read,
+          actual.length - read,
+          this.offset - this.boundary.length + read,
+        );
+        if (!part.bytesRead) throw this.corrupt("incomplete append prefix");
+        read += part.bytesRead;
       }
-      if (matched > 0) {
-        const prefix = Buffer.alloc(matched);
-        let read = 0;
-        while (read < matched) {
-          const result = await file.read(prefix, read, matched - read, this.offset + read);
-          if (result.bytesRead === 0) throw this.corrupt("incomplete append prefix");
-          read += result.bytesRead;
-        }
-        if (!prefix.equals(bytes.subarray(0, matched))) {
-          throw this.corrupt("unexpected bytes after the last checkpoint");
-        }
-      }
+      if (!actual.equals(expected))
+        throw this.corrupt("unexpected bytes after the last checkpoint");
+      return this.tail ? 0 : extra;
     } finally {
       await file.close();
     }
-    // Sync even when a previous append wrote every byte but failed to acknowledge it.
-    await fs.appendFile(this.file, bytes.subarray(matched), { flush: true });
   }
 
   private parseCheckpoint(record: Record<string, unknown>, digest: string): Checkpoint {
@@ -250,6 +335,8 @@ export class SessionJournal {
       checkpoint.eventsDigest !== digest ||
       typeof checkpoint.awaitingModel !== "boolean" ||
       (context?.slot !== 0 && context?.slot !== 1) ||
+      (context.bytes !== undefined &&
+        (!Number.isSafeInteger(context.bytes) || context.bytes < 1)) ||
       typeof context.digest !== "string" ||
       !/^[a-f0-9]{64}$/.test(context.digest) ||
       checkpoint.digest !== checkpointDigest(checkpoint as Checkpoint)
@@ -334,6 +421,7 @@ function checkpointDigest(checkpoint: Omit<Checkpoint, "digest">): string {
       checkpoint.context.slot,
       checkpoint.context.digest,
       checkpoint.awaitingModel,
+      ...(checkpoint.context.bytes === undefined ? [] : [checkpoint.context.bytes]),
     ]),
   );
 }

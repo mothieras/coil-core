@@ -97,3 +97,13 @@ test("rejectAll rejects every outstanding request", () => {
   assert.equal(one.error?.message, "server exited");
   assert.equal(two.error?.message, "server exited");
 });
+
+test("bounds unterminated response lines and rejects ambiguous responses", () => {
+  const stream = new JsonRpcStream();
+  const first = pending(stream, 1);
+  stream.push("字".repeat(1500000));
+  assert.match(first.error?.message ?? "", /line limit/);
+  const second = pending(stream, 2);
+  stream.push('{"id":2}\n');
+  assert.match(second.error?.message ?? "", /missing result/);
+});

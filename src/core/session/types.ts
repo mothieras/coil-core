@@ -13,6 +13,8 @@ import type { ToolSource, ToolResultStatus } from "../tools/types.js";
 export type SessionStatus = "active" | "closed";
 
 export type SessionRecord = {
+  allowedTools?: readonly string[];
+  requiresPermissionChecker?: boolean;
   id: string;
   workspaceRoot: string;
   createdAt: string;
@@ -71,6 +73,7 @@ export type AgentRunProjection = {
 export type ToolCallStatus = "running" | ToolResultStatus;
 
 export type ToolCallProjection = {
+  intentId?: string;
   id: string;
   sessionId: string;
   runId: string;
@@ -232,6 +235,8 @@ export type ConversationMessageAddedEvent = SessionEventBase<"conversation_messa
 };
 
 export type LeadAgentStateSavedEvent = SessionEventBase<"lead_agent_state_saved"> & {
+  /** Unchanged prefix length. Older events always contain a full replacement. */
+  retain?: number;
   state: LeadAgentStateProjection;
 };
 

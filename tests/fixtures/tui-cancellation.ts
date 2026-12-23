@@ -75,7 +75,10 @@ function Root() {
       checkPermission,
       initialController: controller,
       loadProviders: async () => [],
-      onExit: exit,
+      onExit: (code) => {
+        process.exitCode = code ?? 0;
+        exit();
+      },
       model: "scripted-local",
     }),
   });

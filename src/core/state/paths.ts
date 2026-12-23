@@ -32,6 +32,19 @@ export function sessionStatePath(workspaceRoot: string): string {
   return coilStatePath(workspaceRoot, "sessions");
 }
 
+export function safeSegment(value: string): string {
+  if (
+    typeof value !== "string" ||
+    !value.trim() ||
+    value === "." ||
+    value === ".." ||
+    /[\\/:]/.test(value) ||
+    value.includes("\0")
+  )
+    throw new Error("Expected a safe single path segment");
+  return value;
+}
+
 export function sessionPath(workspaceRoot: string, sessionId: string): string {
-  return coilStatePath(workspaceRoot, "sessions", sessionId);
+  return coilStatePath(workspaceRoot, "sessions", safeSegment(sessionId));
 }

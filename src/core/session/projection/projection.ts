@@ -50,9 +50,41 @@ export function applySessionEvent(snapshot: SessionSnapshot, event: SessionEvent
             },
           }
         : snapshot;
-    case "tool_execution_intended":
-    case "tool_execution_recorded":
-      return snapshot;
+    case "tool_execution_intended": {
+      const op = event.operation;
+      return {
+        ...snapshot,
+        toolCalls: snapshot.toolCalls.map((call) =>
+          call.id === op.toolCallId && call.runId === op.runId
+            ? { ...call, intentId: op.id }
+            : call,
+        ),
+      };
+    }
+    case "tool_execution_recorded": {
+      if (!event.uncertain) return snapshot;
+      const call = snapshot.toolCalls.find((item) => item.intentId === event.intentId);
+      if (!call) return snapshot;
+      const pending = snapshot.recovery?.pending ?? [];
+      return {
+        ...snapshot,
+        recovery: {
+          ...snapshot.recovery,
+          pending: [
+            ...pending,
+            {
+              id: event.intentId,
+              kind: "tool",
+              name: call.toolName,
+              runId: call.runId,
+              agentKind: call.agentKind,
+              toolCallId: call.id,
+              ...(call.inputSummary ? { summary: call.inputSummary } : {}),
+            },
+          ],
+        },
+      };
+    }
     case "session_closed":
       return {
         ...snapshot,
@@ -78,7 +110,9 @@ export function applySessionEvent(snapshot: SessionSnapshot, event: SessionEvent
     case "lead_agent_state_saved":
       return {
         ...snapshot,
-        leadAgentMessages: event.state.messages,
+        leadAgentMessages: event.retain
+          ? [...snapshot.leadAgentMessages.slice(0, event.retain), ...event.state.messages]
+          : event.state.messages,
         session: touchSession(snapshot, event.timestamp),
       };
     case "runtime_lifecycle_recorded":
